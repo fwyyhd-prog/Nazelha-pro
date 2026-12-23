@@ -1,0 +1,696 @@
+"""
+نزّلها Pro — خادم استخراج الوسائط الخاص بالمستخدم.
+
+محرك روابط عام (Universal Link Engine) بسلسلة بدائل مرتبة:
+  1) رابط ملف مباشر بأي نوع -> يُرجع كما هو (والتطبيق ينزّله مباشرة)
+  2) بث HLS (.m3u8) / DASH (.mpd) -> yt-dlp، والتنزيل عبر /fetch
+  3) أي منصة أو صفحة ويب -> yt-dlp (بما فيه generic extractor)
+  4) فشل generic -> مسح HTML: og:video/og:audio/og:image
+     وtwitter:player:stream ووسوم <video>/<audio>/<source>/<img>
+  5) لا وسيط إطلاقًا -> خيار «تنزيل الرابط كملف» بدل الفشل
+
+العلامة المائية: يُفضَّل دائمًا المصدر الأصلي النظيف متى وفرته المنصة
+(مثل بث TikTok الأصلي غير الموسوم بدل نسخة download الموسومة)،
+وكل صيغة تحمل watermark: false / true / "unknown".
+لا قصّ ولا معالجة لإخفاء علامة مطبوعة على الفيديو نفسه.
+
+حدود صريحة: المحتوى المحمي بـ DRM أو خلف تسجيل دخول/دفع لا يمكن استخراجه.
+الاستخدام للمحتوى الذي يملك المستخدم حق تنزيله فقط.
+"""
+
+import ipaddress
+import os
+import re
+import shutil
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from html.parser import HTMLParser
+
+import yt_dlp
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+
+API_KEY = os.environ.get("API_KEY", "").strip()
+ALLOW_NO_AUTH = os.environ.get("ALLOW_NO_AUTH", "").strip() == "1"
+PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
+
+USER_AGENT = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+)
+
+app = FastAPI(title="Nazzelha Pro Extractor", version="1.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["*"],
+)
+
+
+class ExtractRequest(BaseModel):
+    url: str
+
+
+# ---------------------------------------------------------------- auth
+
+def require_auth(x_api_key: str | None) -> None:
+    if not API_KEY:
+        if ALLOW_NO_AUTH:
+            return
+        raise HTTPException(
+            status_code=503,
+            detail="الخادم غير مهيأ: عيّن متغير البيئة API_KEY على الخادم ثم أدخل نفس المفتاح في إعدادات التطبيق.",
+        )
+    if not x_api_key or x_api_key != API_KEY:
+        raise HTTPException(status_code=401, detail="مفتاح API غير صحيح أو مفقود.")
+
+
+# ---------------------------------------------------------------- helpers
+
+def validate_url(url: str) -> str:
+    url = (url or "").strip()
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise HTTPException(status_code=400, detail="الرابط غير صحيح. أرسل رابطًا كاملًا يبدأ بـ https://")
+    host = parsed.hostname.lower()
+    if host in ("localhost",) or host.endswith(".local"):
+        raise HTTPException(status_code=400, detail="روابط الشبكة المحلية غير مسموحة على الخادم.")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+            raise HTTPException(status_code=400, detail="عناوين IP الخاصة غير مسموحة على الخادم.")
+    except ValueError:
+        pass  # اسم نطاق عادي
+    return url
+
+
+def path_extension(url: str) -> str:
+    path = urllib.parse.urlparse(url).path
+    _, dot, ext = path.rpartition(".")
+    return ext.lower() if dot else ""
+
+
+DIRECT_KINDS = {
+    "mp4": "video", "mov": "video", "m4v": "video", "webm": "video",
+    "mkv": "video", "avi": "video", "3gp": "video", "ts": "video",
+    "mp3": "audio", "m4a": "audio", "wav": "audio", "aac": "audio",
+    "ogg": "audio", "flac": "audio", "opus": "audio", "wma": "audio",
+    "jpg": "image", "jpeg": "image", "png": "image", "gif": "image",
+    "webp": "image", "heic": "image", "bmp": "image", "svg": "image",
+    "pdf": "file", "zip": "file", "rar": "file", "7z": "file",
+    "tar": "file", "gz": "file", "doc": "file", "docx": "file",
+    "xls": "file", "xlsx": "file", "ppt": "file", "pptx": "file",
+    "txt": "file", "csv": "file", "epub": "file", "apk": "file",
+    "ipa": "file", "dmg": "file", "iso": "file", "bin": "file",
+}
+
+STREAM_EXTENSIONS = {"m3u8", "mpd"}
+
+# منصات يوفر yt-dlp بثها الأصلي بدون علامة مائية مضافة
+KNOWN_CLEAN_EXTRACTORS = (
+    "youtube", "instagram", "facebook", "twitter", "pinterest",
+    "twitch", "linkedin", "tumblr", "soundcloud", "vimeo",
+    "reddit", "dailymotion", "bilibili", "tiktok", "threads",
+    "snapchat", "streamable", "gfycat", "imgur",
+)
+
+PLATFORM_NAMES = [
+    ("youtube", "YouTube"), ("youtu", "YouTube"), ("tiktok", "TikTok"),
+    ("instagram", "Instagram"), ("twitter", "X"), ("facebook", "Facebook"),
+    ("pinterest", "Pinterest"), ("twitch", "Twitch"), ("linkedin", "LinkedIn"),
+    ("tumblr", "Tumblr"), ("soundcloud", "SoundCloud"), ("vimeo", "Vimeo"),
+    ("reddit", "Reddit"), ("threads", "Threads"), ("snapchat", "Snapchat"),
+    ("dailymotion", "Dailymotion"), ("bilibili", "Bilibili"),
+    ("generic", "رابط ويب عام"),
+]
+
+
+def friendly_platform(extractor: str, url: str) -> str:
+    key = (extractor or "").lower()
+    for needle, name in PLATFORM_NAMES:
+        if needle in key:
+            return name
+    host = urllib.parse.urlparse(url).hostname or ""
+    return host.replace("www.", "") or "رابط ويب عام"
+
+
+def infer_watermark(fmt: dict, extractor: str, kind: str):
+    """false = نظيف، true = موسوم، "unknown" = غير مؤكد."""
+    if kind == "audio":
+        return False
+    note = " ".join(
+        str(fmt.get(field) or "")
+        for field in ("format_note", "format_id", "format")
+    ).lower()
+    if "watermark" in note:
+        return True
+    key = (extractor or "").lower()
+    if any(name in key for name in KNOWN_CLEAN_EXTRACTORS):
+        return False
+    return "unknown"
+
+
+def watermark_rank(value) -> int:
+    if value is False:
+        return 0
+    if value == "unknown":
+        return 1
+    return 2
+
+
+def fetch_url(request: Request, page_url: str, format_id: str) -> str:
+    base = PUBLIC_BASE_URL or str(request.base_url).rstrip("/")
+    query = urllib.parse.urlencode({"url": page_url, "format_id": format_id})
+    return f"{base}/fetch?{query}"
+
+
+def http_head(url: str):
+    request = urllib.request.Request(url, method="HEAD",
+                                     headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return response.status, {k.lower(): v for k, v in response.headers.items()}
+    except Exception:
+        return None, {}
+
+
+def filename_from_disposition(disposition: str):
+    if not disposition:
+        return None
+    match = re.search(r"filename\*\s*=\s*[^']*''([^;]+)", disposition, re.I)
+    if match:
+        return urllib.parse.unquote(match.group(1).strip().strip('"'))
+    match = re.search(r'filename\s*=\s*"?([^";]+)"?', disposition, re.I)
+    if match:
+        return urllib.parse.unquote(match.group(1).strip())
+    return None
+
+
+CONTENT_TYPE_EXT = {
+    "video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm",
+    "video/x-matroska": "mkv", "audio/mpeg": "mp3", "audio/mp4": "m4a",
+    "audio/x-m4a": "m4a", "audio/wav": "wav", "audio/x-wav": "wav",
+    "audio/ogg": "ogg", "audio/flac": "flac", "image/jpeg": "jpg",
+    "image/png": "png", "image/gif": "gif", "image/webp": "webp",
+    "image/heic": "heic", "application/pdf": "pdf",
+    "application/zip": "zip", "application/octet-stream": "bin",
+    "text/plain": "txt",
+}
+
+
+def kind_for_content_type(content_type: str):
+    if content_type.startswith("video/"):
+        return "video"
+    if content_type.startswith("audio/"):
+        return "audio"
+    if content_type.startswith("image/"):
+        return "image"
+    if content_type.startswith("application/") or content_type.startswith("text/"):
+        return "file"
+    return None
+
+
+# ------------------------------------------------- 1) رابط ملف مباشر
+
+def probe_direct_file(url: str):
+    ext = path_extension(url)
+    if ext in STREAM_EXTENSIONS:
+        return None
+    status, headers = http_head(url)
+    content_type = (headers.get("content-type") or "").split(";")[0].strip().lower()
+    if "text/html" in content_type or "application/xhtml" in content_type:
+        return None
+    if "mpegurl" in content_type or "dash+xml" in content_type:
+        return None  # بث -> yt-dlp
+    if status is None or status >= 400:
+        # HEAD فشل/رُفض: إن كان الامتداد معروفًا نرجعه كملف مباشر رغم ذلك
+        if ext not in DIRECT_KINDS:
+            return None
+        content_type = ""
+        headers = {}
+    elif not content_type and ext not in DIRECT_KINDS:
+        return None
+
+    filename = filename_from_disposition(headers.get("content-disposition", ""))
+    if not filename:
+        last = urllib.parse.urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]
+        filename = urllib.parse.unquote(last) if last else None
+    name_ext = filename.rpartition(".")[2].lower() if filename and "." in filename else ""
+    final_ext = name_ext or ext or CONTENT_TYPE_EXT.get(content_type, "bin")
+    kind = kind_for_content_type(content_type) or DIRECT_KINDS.get(final_ext, "file")
+    title = filename or "ملف مباشر"
+    if "." in title and title.rpartition(".")[2].lower() == final_ext:
+        title = title.rpartition(".")[0] or title
+    size = headers.get("content-length")
+    return {
+        "title": title,
+        "platform": "رابط مباشر",
+        "thumbnail": None,
+        "duration": None,
+        "webpage_url": url,
+        "note": None,
+        "formats": [{
+            "id": "direct",
+            "label": f"{ {'video':'فيديو','audio':'صوت','image':'صورة','file':'ملف'}[kind] } {final_ext.upper()}",
+            "kind": kind,
+            "url": url,
+            "ext": final_ext,
+            "filesize": int(size) if size and size.isdigit() else None,
+            "width": None, "height": None, "abr": None,
+            "has_audio": True,
+            "watermark": False,
+        }],
+    }
+
+
+# ------------------------------------------------- 2+3) yt-dlp
+
+def ytdlp_extract(url: str) -> dict:
+    options = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "skip_download": True,
+        "socket_timeout": 30,
+        "http_headers": {"User-Agent": USER_AGENT},
+    }
+    with yt_dlp.YoutubeDL(options) as ydl:
+        return ydl.extract_info(url, download=False)
+
+
+def build_formats(info: dict, page_url: str, request: Request) -> list:
+    extractor = info.get("extractor_key") or info.get("extractor") or ""
+    raw_formats = info.get("formats") or []
+    if not raw_formats and info.get("url"):
+        raw_formats = [info]
+
+    candidates = []
+    for fmt in raw_formats:
+        fmt_url = fmt.get("url")
+        if not fmt_url:
+            continue
+        protocol = (fmt.get("protocol") or "").lower()
+        ext = (fmt.get("ext") or "").lower()
+        vcodec = fmt.get("vcodec")
+        acodec = fmt.get("acodec")
+        is_stream = (
+            "m3u8" in protocol or "dash" in protocol
+            or ext in STREAM_EXTENSIONS
+            or path_extension(fmt_url) in STREAM_EXTENSIONS
+        )
+        if ext in ("jpg", "jpeg", "png", "webp", "gif") and vcodec in (None, "none"):
+            kind = "image"
+        elif vcodec and vcodec != "none":
+            kind = "video"
+        elif acodec and acodec != "none":
+            kind = "audio"
+        else:
+            # صيغة بدون ترميز معلن (generic/مباشرة): خمّن من الامتداد
+            kind = DIRECT_KINDS.get(ext, "video")
+        has_audio = bool(acodec and acodec != "none") or kind in ("audio", "image")
+        height = fmt.get("height")
+        abr = fmt.get("abr")
+        watermark = infer_watermark(fmt, extractor, kind)
+        format_id = str(fmt.get("format_id") or fmt_url)
+
+        if kind == "video":
+            label = f"{height}p {ext.upper()}" if height else f"فيديو {ext.upper()}"
+        elif kind == "audio":
+            label = f"صوت {int(abr)}kbps {ext.upper()}" if abr else f"صوت {ext.upper()}"
+        elif kind == "image":
+            width = fmt.get("width")
+            label = f"صورة {width}x{height}" if width and height else f"صورة {ext.upper()}"
+        else:
+            label = f"ملف {ext.upper()}"
+
+        download_url = fmt_url
+        if is_stream:
+            # البث لا يُنزَّل كملف مباشرة؛ الخادم يجلبه ويحوّله لملف عبر /fetch
+            download_url = fetch_url(request, page_url, format_id)
+            label += " (بث عبر الخادم)"
+            if ext in STREAM_EXTENSIONS:
+                ext = "mp4"
+
+        candidates.append({
+            "id": format_id,
+            "label": label,
+            "kind": kind,
+            "url": download_url,
+            "ext": ext or ("mp4" if kind == "video" else "bin"),
+            "filesize": fmt.get("filesize") or fmt.get("filesize_approx"),
+            "width": fmt.get("width"),
+            "height": height,
+            "abr": abr,
+            "has_audio": has_audio,
+            "watermark": watermark,
+            "_tbr": fmt.get("tbr") or 0,
+            "_stream": is_stream,
+        })
+
+    # إزالة التكرار: نفس النوع/الدقة/الامتداد/الصوت/العلامة -> الأعلى معدلًا
+    deduped = {}
+    for fmt in candidates:
+        key = (fmt["kind"], fmt["height"], fmt["ext"],
+               fmt["has_audio"], str(fmt["watermark"]))
+        existing = deduped.get(key)
+        if existing is None or (fmt["_tbr"] or 0) > (existing["_tbr"] or 0):
+            deduped[key] = fmt
+    formats = list(deduped.values())
+
+    # خيار دمج: أعلى فيديو نظيف بدون صوت + أفضل صوت، عبر الخادم
+    silent_videos = [f for f in formats
+                     if f["kind"] == "video" and not f["has_audio"] and not f["_stream"]]
+    audios = [f for f in formats if f["kind"] == "audio"]
+    if silent_videos and audios:
+        best_silent = sorted(
+            silent_videos,
+            key=lambda f: (watermark_rank(f["watermark"]), -(f["height"] or 0)),
+        )[0]
+        formats.append({
+            "id": f"merged-{best_silent['id']}",
+            "label": f"{best_silent['height']}p مع الصوت (دمج عبر الخادم)"
+                     if best_silent["height"] else "فيديو مع الصوت (دمج عبر الخادم)",
+            "kind": "video",
+            "url": fetch_url(request, page_url, f"{best_silent['id']}+ba"),
+            "ext": "mp4",
+            "filesize": None,
+            "width": best_silent["width"],
+            "height": best_silent["height"],
+            "abr": None,
+            "has_audio": True,
+            "watermark": best_silent["watermark"],
+            "_tbr": best_silent["_tbr"],
+            "_stream": False,
+        })
+
+    kind_order = {"video": 0, "audio": 1, "image": 2, "file": 3}
+    formats.sort(key=lambda f: (
+        watermark_rank(f["watermark"]),          # النظيف أولًا دائمًا
+        kind_order.get(f["kind"], 9),
+        0 if f["has_audio"] else 1,
+        -(f["height"] or 0),
+        -(f["_tbr"] or 0),
+    ))
+
+    # قصّ القائمة لحد معقول لكل نوع
+    limits = {"video": 14, "audio": 6, "image": 8, "file": 4}
+    counts, trimmed = {}, []
+    for fmt in formats:
+        counts[fmt["kind"]] = counts.get(fmt["kind"], 0) + 1
+        if counts[fmt["kind"]] <= limits.get(fmt["kind"], 4):
+            fmt.pop("_tbr", None)
+            fmt.pop("_stream", None)
+            trimmed.append(fmt)
+    return trimmed
+
+
+def ytdlp_result(url: str, request: Request):
+    info = ytdlp_extract(url)
+    if info.get("_type") == "playlist":
+        entries = [e for e in (info.get("entries") or []) if e]
+        if not entries:
+            return None
+        info = entries[0]
+    formats = build_formats(info, url, request)
+    if not formats:
+        return None
+    extractor = info.get("extractor_key") or info.get("extractor") or ""
+    return {
+        "title": info.get("title") or "بدون عنوان",
+        "platform": friendly_platform(extractor, url),
+        "thumbnail": info.get("thumbnail"),
+        "duration": info.get("duration"),
+        "webpage_url": info.get("webpage_url") or url,
+        "note": None,
+        "formats": formats,
+    }
+
+
+# ------------------------------------------------- 4) مسح صفحة الويب
+
+class PageMediaParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.meta = {}
+        self.media = []  # (kind, src)
+        self.title_parts = []
+        self._in_title = False
+
+    def handle_starttag(self, tag, attrs):
+        attr = dict(attrs)
+        if tag == "title":
+            self._in_title = True
+        elif tag == "meta":
+            key = (attr.get("property") or attr.get("name") or "").lower()
+            content = attr.get("content")
+            if key and content:
+                self.meta.setdefault(key, content)
+        elif tag in ("video", "audio"):
+            if attr.get("src"):
+                self.media.append((tag, attr["src"]))
+            if attr.get("poster"):
+                self.media.append(("image", attr["poster"]))
+        elif tag == "source":
+            src, mime = attr.get("src"), (attr.get("type") or "")
+            if src:
+                kind = "audio" if mime.startswith("audio") else "video"
+                self.media.append((kind, src))
+        elif tag == "img":
+            src = attr.get("src") or attr.get("data-src")
+            if src:
+                self.media.append(("image", src))
+        elif tag == "a":
+            href = attr.get("href") or ""
+            ext = path_extension(href)
+            if ext in DIRECT_KINDS:
+                self.media.append((DIRECT_KINDS[ext], href))
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self._in_title = False
+
+    def handle_data(self, data):
+        if self._in_title:
+            self.title_parts.append(data)
+
+
+def scrape_page(url: str):
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=25) as response:
+            content_type = (response.headers.get("Content-Type") or "").lower()
+            if "html" not in content_type and "text" not in content_type:
+                return None
+            raw = response.read(3_000_000)
+            charset = response.headers.get_content_charset() or "utf-8"
+            final_url = response.geturl()
+    except Exception:
+        return None
+    html = raw.decode(charset, errors="ignore")
+    parser = PageMediaParser()
+    try:
+        parser.feed(html)
+    except Exception:
+        return None
+
+    found = []  # (kind, absolute_url, priority)
+    meta = parser.meta
+    for key, kind in (
+        ("og:video", "video"), ("og:video:url", "video"),
+        ("og:video:secure_url", "video"),
+        ("twitter:player:stream", "video"),
+        ("og:audio", "audio"), ("og:audio:url", "audio"),
+        ("og:image", "image"), ("og:image:url", "image"),
+        ("twitter:image", "image"),
+    ):
+        if meta.get(key):
+            found.append((kind, meta[key], 0))
+    for kind, src in parser.media:
+        found.append((kind, src, 1))
+
+    seen, formats = set(), []
+    for kind, src, _priority in sorted(found, key=lambda item: item[2]):
+        absolute = urllib.parse.urljoin(final_url, src.strip())
+        if not absolute.startswith(("http://", "https://")) or absolute in seen:
+            continue
+        if absolute.startswith("data:"):
+            continue
+        seen.add(absolute)
+        ext = path_extension(absolute)
+        if ext in STREAM_EXTENSIONS:
+            continue  # بث داخل صفحة: يحتاج yt-dlp على رابط البث نفسه
+        kind = DIRECT_KINDS.get(ext, kind)
+        label = {"video": "فيديو من الصفحة", "audio": "صوت من الصفحة",
+                 "image": "صورة من الصفحة", "file": "ملف من الصفحة"}[kind]
+        if ext:
+            label += f" {ext.upper()}"
+        formats.append({
+            "id": f"scraped-{len(formats)}",
+            "label": label,
+            "kind": kind,
+            "url": absolute,
+            "ext": ext or ("mp4" if kind == "video" else "bin"),
+            "filesize": None, "width": None, "height": None, "abr": None,
+            "has_audio": True,
+            "watermark": False if kind == "audio" else "unknown",
+        })
+        if len(formats) >= 20:
+            break
+    if not formats:
+        return None
+
+    title = (meta.get("og:title") or meta.get("twitter:title")
+             or "".join(parser.title_parts).strip() or "صفحة ويب")
+    kind_order = {"video": 0, "audio": 1, "image": 2, "file": 3}
+    formats.sort(key=lambda f: kind_order.get(f["kind"], 9))
+    return {
+        "title": title.strip()[:200],
+        "platform": friendly_platform("", url),
+        "thumbnail": meta.get("og:image") or meta.get("twitter:image"),
+        "duration": None,
+        "webpage_url": url,
+        "note": "استُخرجت الوسائط من صفحة الويب مباشرة (og:video / وسوم الوسائط). حالة العلامة المائية غير مؤكدة لهذه الخيارات.",
+        "formats": formats,
+    }
+
+
+# ------------------------------------------------- 5) تنزيل الرابط كملف
+
+def fallback_file_result(url: str, reason: str = ""):
+    ext = path_extension(url) or "html"
+    host = urllib.parse.urlparse(url).hostname or "رابط"
+    note = ("لم نجد وسيطًا قابلًا للاستخراج من هذا الرابط، فهذا الخيار ينزّل "
+            "الرابط نفسه كملف كما هو. المحتوى المحمي بـ DRM أو خلف تسجيل "
+            "دخول/دفع لا يمكن استخراجه.")
+    if reason:
+        note += f" ({reason})"
+    return {
+        "title": host,
+        "platform": "رابط ويب عام",
+        "thumbnail": None,
+        "duration": None,
+        "webpage_url": url,
+        "note": note,
+        "formats": [{
+            "id": "as-file",
+            "label": "تنزيل الرابط كملف",
+            "kind": "file",
+            "url": url,
+            "ext": ext,
+            "filesize": None, "width": None, "height": None, "abr": None,
+            "has_audio": True,
+            "watermark": "unknown",
+        }],
+    }
+
+
+# ---------------------------------------------------------------- routes
+
+@app.get("/health")
+def health():
+    return {
+        "status": "ok",
+        "service": "nazzelha-pro-extractor",
+        "yt_dlp_version": yt_dlp.version.__version__,
+        "auth_configured": bool(API_KEY),
+    }
+
+
+@app.post("/extract")
+def extract(payload: ExtractRequest, request: Request,
+            x_api_key: str | None = Header(default=None)):
+    require_auth(x_api_key)
+    url = validate_url(payload.url)
+
+    # 2) بث HLS/DASH عبر yt-dlp مباشرة
+    if path_extension(url) in STREAM_EXTENSIONS:
+        try:
+            result = ytdlp_result(url, request)
+        except Exception as error:
+            raise HTTPException(
+                status_code=422,
+                detail=f"تعذر استخراج رابط البث. قد يكون محميًا بـ DRM أو منتهيًا. ({str(error)[:200]})",
+            )
+        if result:
+            result["platform"] = "بث HLS/DASH"
+            return result
+        raise HTTPException(status_code=422,
+                            detail="لم يجد الخادم صيغًا في رابط البث هذا.")
+
+    # 1) ملف مباشر بأي نوع
+    direct = probe_direct_file(url)
+    if direct:
+        return direct
+
+    # 3) منصات + أي صفحة ويب عبر yt-dlp (generic)
+    ytdlp_error = ""
+    try:
+        result = ytdlp_result(url, request)
+        if result:
+            return result
+    except yt_dlp.utils.DownloadError as error:
+        ytdlp_error = str(error)
+    except Exception as error:  # لا نوقف السلسلة عند أي خطأ
+        ytdlp_error = str(error)
+
+    # 4) مسح صفحة الويب
+    scraped = scrape_page(url)
+    if scraped:
+        return scraped
+
+    # 5) تنزيل الرابط كملف بدل الفشل
+    reason = ""
+    lowered = ytdlp_error.lower()
+    if "login" in lowered or "sign in" in lowered or "private" in lowered:
+        reason = "يبدو أن المحتوى خاص أو خلف تسجيل دخول"
+    elif "drm" in lowered:
+        reason = "المحتوى محمي بـ DRM"
+    return fallback_file_result(url, reason)
+
+
+@app.get("/fetch")
+def fetch(url: str, format_id: str, background: BackgroundTasks,
+          x_api_key: str | None = Header(default=None)):
+    """يجلب صيغة تحتاج معالجة خادم (بث HLS/DASH أو دمج فيديو+صوت)
+    ويعيدها ملفًا واحدًا للتطبيق."""
+    require_auth(x_api_key)
+    url = validate_url(url)
+    if not re.fullmatch(r"[A-Za-z0-9._+\-*/<>=,\[\]]{1,120}", format_id or ""):
+        raise HTTPException(status_code=400, detail="معرّف الصيغة غير صالح.")
+
+    workdir = tempfile.mkdtemp(prefix="nazzelha-")
+    options = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "format": format_id,
+        "merge_output_format": "mp4",
+        "outtmpl": os.path.join(workdir, "%(title).80s.%(ext)s"),
+        "socket_timeout": 60,
+        "http_headers": {"User-Agent": USER_AGENT},
+    }
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            ydl.download([url])
+    except Exception as error:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise HTTPException(
+            status_code=422,
+            detail=f"تعذر جلب الملف عبر الخادم. حدّث yt-dlp وحاول مجددًا. ({str(error)[:200]})",
+        )
+
+    files = [
+        os.path.join(workdir, name) for name in os.listdir(workdir)
+        if not name.endswith((".part", ".ytdl"))
+    ]
+    if not files:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise HTTPException(status_code=422, detail="لم ينتج الخادم ملفًا لهذه الصيغة.")
+    biggest = max(files, key=os.path.getsize)
+    background.add_task(shutil.rmtree, workdir, ignore_errors=True)
+    return FileResponse(biggest, filename=os.path.basename(biggest))

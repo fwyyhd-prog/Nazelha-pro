@@ -1,0 +1,12 @@
+services:
+  extractor:
+    build: .
+    container_name: nazzelha-extractor
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      # غيّر المفتاح لقيمة سرية طويلة، وأدخل نفسها في إعدادات التطبيق
+      API_KEY: "change-me-to-a-long-secret"
+      # اختياري: إن كان الخادم خلف بروكسي/نطاق، ضع عنوانه العام هنا
+      # PUBLIC_BASE_URL: "https://dl.example.com"
