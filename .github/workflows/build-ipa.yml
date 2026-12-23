@@ -7,8 +7,8 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
-    steps:
+    runs-on: macosmacos-latest-14
+    runs-on:macos-latest
       - name: Checkout
         uses: actions/checkout@v4
 
