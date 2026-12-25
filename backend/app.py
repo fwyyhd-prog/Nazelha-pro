@@ -19,6 +19,7 @@
 """
 
 import ipaddress
+import json
 import os
 import re
 import shutil
@@ -559,6 +560,132 @@ def scrape_page(url: str):
     }
 
 
+# ------------------------------------------------- Snapchat خاص
+# مستخرج yt-dlp يطابق فقط snapchat.com/spotlight/<id>، بينما روابط
+# المشاركة من التطبيق تأتي /@user/spotlight/<id> أو /t/<id>، والستوري
+# /@user أو /@user/highlight/<uuid> — فنطبّع الرابط أولًا، وإن فشل
+# الاستخراج نمسح __NEXT_DATA__ في الصفحة عن روابط الوسائط المباشرة.
+
+DESKTOP_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+)
+
+
+def is_snapchat(url: str) -> bool:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return host == "snapchat.com" or host.endswith(".snapchat.com")
+
+
+def normalize_snapchat_url(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    path = parsed.path.rstrip("/")
+    match = re.fullmatch(r"/@[^/]+/spotlight/([\w-]+)", path)
+    if match:
+        return f"https://www.snapchat.com/spotlight/{match.group(1)}"
+    if re.fullmatch(r"/t/[\w-]+", path):
+        # رابط مشاركة قصير: تتبّع التحويل ثم طبّع الوجهة
+        request = urllib.request.Request(url, headers={"User-Agent": DESKTOP_UA})
+        try:
+            with urllib.request.urlopen(request, timeout=25) as response:
+                final = response.geturl()
+            if final != url:
+                return normalize_snapchat_url(final)
+        except Exception:
+            pass
+    return url
+
+
+def _collect_media_urls(node, found: list, depth: int = 0) -> None:
+    if depth > 14 or len(found) > 300:
+        return
+    if isinstance(node, dict):
+        # snapMediaType: 0 = صورة، 1 = فيديو؛ ورابط mediaUrl على CDN
+        # سناب شات غالبًا بلا امتداد ملف
+        media_type = node.get("snapMediaType")
+        for key, value in node.items():
+            if key in ("mediaUrl", "media_url") and isinstance(value, str) \
+                    and value.startswith("http"):
+                kind = "image" if media_type == 0 else "video"
+                found.append((kind, value))
+            else:
+                _collect_media_urls(value, found, depth + 1)
+    elif isinstance(node, list):
+        for value in node:
+            _collect_media_urls(value, found, depth + 1)
+    elif isinstance(node, str) and node.startswith("http"):
+        lowered = node.lower()
+        if any(skip in lowered for skip in ("bitmoji", "avatar", "profile_pic", "/add/")):
+            return
+        ext = path_extension(node)
+        if "sc-cdn.net/d/" in lowered:
+            found.append(("video", node))
+        elif ext in ("mp4", "mov", "m4v", "webm", "m3u8"):
+            found.append(("video", node))
+        elif ext in ("jpg", "jpeg", "png", "webp") and (
+            "sc-cdn" in lowered or "snapchat" in lowered
+        ):
+            found.append(("image", node))
+
+
+def snapchat_scrape(url: str):
+    request = urllib.request.Request(url, headers={"User-Agent": DESKTOP_UA})
+    try:
+        with urllib.request.urlopen(request, timeout=25) as response:
+            html = response.read(5_000_000).decode("utf-8", errors="ignore")
+    except Exception:
+        return None
+    match = re.search(
+        r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
+    if not match:
+        return None
+    try:
+        data = json.loads(match.group(1))
+    except Exception:
+        return None
+    found: list = []
+    _collect_media_urls(data, found)
+    seen, videos, images = set(), [], []
+    for kind, media_url in found:
+        if media_url in seen:
+            continue
+        seen.add(media_url)
+        (videos if kind == "video" else images).append(media_url)
+    # فيديو الستوري/الأضواء أولًا؛ الصور فقط إن لم يوجد فيديو (سناب صورة)
+    chosen = [("video", u) for u in videos[:10]] or \
+             [("image", u) for u in images[:5]]
+    if not chosen:
+        return None
+    formats = []
+    for index, (kind, media_url) in enumerate(chosen):
+        ext = path_extension(media_url) or ("jpg" if kind == "image" else "mp4")
+        if ext == "m3u8":
+            continue  # بث يحتاج yt-dlp على رابط البث نفسه
+        formats.append({
+            "id": f"snapchat-{index}",
+            "label": f"{'فيديو' if kind == 'video' else 'صورة'} سناب شات {ext.upper()}",
+            "kind": kind,
+            "url": media_url,
+            "ext": ext,
+            "filesize": None, "width": None, "height": None, "abr": None,
+            "has_audio": True,
+            "watermark": False,
+        })
+    if not formats:
+        return None
+    username = re.search(r"/@([^/]+)", urllib.parse.urlparse(url).path)
+    title = f"Snapchat @{username.group(1)}" if username else "Snapchat"
+    return {
+        "title": title,
+        "platform": "Snapchat",
+        "thumbnail": images[0] if images else None,
+        "duration": None,
+        "webpage_url": url,
+        "note": None,
+        "formats": formats,
+    }
+
+
 # ------------------------------------------------- 5) تنزيل الرابط كملف
 
 def fallback_file_result(url: str, reason: str = ""):
@@ -621,6 +748,21 @@ def extract(payload: ExtractRequest, request: Request,
             return result
         raise HTTPException(status_code=422,
                             detail="لم يجد الخادم صيغًا في رابط البث هذا.")
+
+    # Snapchat: طبّع رابط المشاركة/الأضواء، ثم yt-dlp، ثم مسح الستوري
+    if is_snapchat(url):
+        normalized = normalize_snapchat_url(url)
+        try:
+            result = ytdlp_result(normalized, request)
+            if result:
+                result["platform"] = "Snapchat"
+                return result
+        except Exception:
+            pass
+        for candidate in dict.fromkeys((normalized, url)):
+            scraped_snap = snapchat_scrape(candidate)
+            if scraped_snap:
+                return scraped_snap
 
     # 1) ملف مباشر بأي نوع
     direct = probe_direct_file(url)
