@@ -584,7 +584,15 @@ def normalize_snapchat_url(url: str) -> str:
     if match:
         return f"https://www.snapchat.com/spotlight/{match.group(1)}"
     if re.fullmatch(r"/t/[\w-]+", path):
-        # رابط مشاركة قصير: تتبّع التحويل ثم طبّع الوجهة
+        # رابط مشاركة قصير: تتبّع التحويل بمحاكاة متصفح ثم طبّع الوجهة
+        try:
+            from curl_cffi import requests as cffi_requests
+            final = cffi_requests.get(
+                url, impersonate="chrome", timeout=30).url
+            if final and final != url:
+                return normalize_snapchat_url(final)
+        except Exception:
+            pass
         request = urllib.request.Request(url, headers={"User-Agent": DESKTOP_UA})
         try:
             with urllib.request.urlopen(request, timeout=25) as response:
@@ -628,13 +636,56 @@ def _collect_media_urls(node, found: list, depth: int = 0) -> None:
             found.append(("image", node))
 
 
-def snapchat_scrape(url: str):
+def snapchat_fetch(url: str):
+    """سناب شات يحجب الطلبات العادية بـ403؛ محاكاة متصفح Chrome
+    (curl_cffi) تمرّر الصفحة كما يراها المتصفح الحقيقي."""
+    try:
+        from curl_cffi import requests as cffi_requests
+        response = cffi_requests.get(url, impersonate="chrome", timeout=30)
+        if response.status_code == 200:
+            return response.text
+    except Exception:
+        pass
     request = urllib.request.Request(url, headers={"User-Agent": DESKTOP_UA})
     try:
         with urllib.request.urlopen(request, timeout=25) as response:
-            html = response.read(5_000_000).decode("utf-8", errors="ignore")
+            return response.read(5_000_000).decode("utf-8", errors="ignore")
     except Exception:
         return None
+
+
+def snapchat_scrape(url: str):
+    html = snapchat_fetch(url)
+    if not html:
+        return None
+    # أضواء/ستوري عام: og:video هو رابط الفيديو المباشر نفسه
+    parser = PageMediaParser()
+    try:
+        parser.feed(html)
+    except Exception:
+        parser = None
+    if parser:
+        og_video = parser.meta.get("og:video") or parser.meta.get("og:video:secure_url")
+        if og_video:
+            title = parser.meta.get("og:title") or "Snapchat"
+            return {
+                "title": title.strip()[:200],
+                "platform": "Snapchat",
+                "thumbnail": parser.meta.get("og:image"),
+                "duration": None,
+                "webpage_url": url,
+                "note": None,
+                "formats": [{
+                    "id": "snapchat-og",
+                    "label": "فيديو سناب شات MP4",
+                    "kind": "video",
+                    "url": og_video,
+                    "ext": "mp4",
+                    "filesize": None, "width": None, "height": None, "abr": None,
+                    "has_audio": True,
+                    "watermark": False,
+                }],
+            }
     match = re.search(
         r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
     if not match:
