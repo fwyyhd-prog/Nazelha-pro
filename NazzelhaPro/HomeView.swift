@@ -19,6 +19,9 @@ struct HomeView: View {
     @State private var batchStatus: String?
     @State private var pendingAction: PendingAction?
     @State private var showWiFiAlert = false
+    @FocusState private var focusedField: Field?
+
+    private enum Field { case url, batch }
 
     private enum PendingAction {
         case extract
@@ -43,6 +46,30 @@ struct HomeView: View {
                             clipboardBanner
                         }
                         linkCard
+                        if result != nil || errorMessage != nil {
+                            HStack {
+                                Button {
+                                    focusedField = nil
+                                    result = nil
+                                    errorMessage = nil
+                                    selectedFormatID = nil
+                                    urlText = ""
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "chevron.backward")
+                                        Text(store.tr("رجوع", "Back"))
+                                    }
+                                    .font(.subheadline.bold())
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 9)
+                                    .background(Color.white.opacity(0.12))
+                                    .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                Spacer()
+                            }
+                        }
                         if let errorMessage {
                             errorCard(errorMessage)
                         }
@@ -58,8 +85,16 @@ struct HomeView: View {
                     }
                     .padding(20)
                 }
+                .scrollDismissesKeyboard(.interactively)
             }
             .navigationBarHidden(true)
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button(store.tr("تم", "Done")) { focusedField = nil }
+                        .bold()
+                }
+            }
         }
         .onAppear { checkClipboard() }
         .onChange(of: scenePhase) { _, phase in
@@ -181,6 +216,9 @@ struct HomeView: View {
                 TextField(store.tr("الصق رابط الفيديو أو الصوت أو الصور هنا…",
                                    "Paste a video, audio or photo link here…"),
                           text: $urlText)
+                    .focused($focusedField, equals: .url)
+                    .submitLabel(.go)
+                    .onSubmit { requestAction(.extract) }
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -455,6 +493,7 @@ struct HomeView: View {
                     .font(.footnote)
                     .foregroundStyle(.white.opacity(0.65))
                 TextEditor(text: $batchText)
+                    .focused($focusedField, equals: .batch)
                     .frame(height: 120)
                     .scrollContentBackground(.hidden)
                     .padding(10)
@@ -519,6 +558,7 @@ struct HomeView: View {
     }
 
     private func requestAction(_ action: PendingAction) {
+        focusedField = nil
         if store.wifiWarning != nil && action != .extract {
             pendingAction = action
             showWiFiAlert = true

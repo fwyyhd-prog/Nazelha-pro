@@ -45,7 +45,9 @@ struct LibraryView: View {
             .toolbarColorScheme(.dark, for: .navigationBar)
             .searchable(text: $searchText,
                         prompt: Text(store.tr("ابحث في مكتبتك…", "Search your library…")))
+            .scrollDismissesKeyboard(.interactively)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) { BackToHomeButton() }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         favoritesOnly.toggle()

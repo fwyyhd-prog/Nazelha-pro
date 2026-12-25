@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// هوية «نزّلها Pro»: كحلي/أسود فاخر + تدرج أحمر-وردي.
 enum Theme {
@@ -29,6 +30,30 @@ struct CardBackground: ViewModifier {
 
 extension View {
     func cardStyle() -> some View { modifier(CardBackground()) }
+
+    /// إخفاء الكيبورد فورًا من أي مكان.
+    func hideKeyboard() {
+        UIApplication.shared.sendAction(
+            #selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+}
+
+/// زر رجوع واضح يعود للرئيسية من أي تبويب.
+struct BackToHomeButton: View {
+    @EnvironmentObject private var store: AppStore
+
+    var body: some View {
+        Button {
+            hideKeyboard()
+            store.selectedTab = 0
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "chevron.backward")
+                Text(store.tr("رجوع", "Back"))
+            }
+            .font(.subheadline.bold())
+        }
+    }
 }
 
 struct PrimaryButtonStyle: ButtonStyle {

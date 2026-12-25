@@ -39,6 +39,7 @@ struct HistoryView: View {
             .navigationTitle(store.tr("السجل", "History"))
             .toolbarColorScheme(.dark, for: .navigationBar)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) { BackToHomeButton() }
                 if !store.history.isEmpty {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button(role: .destructive) {
@@ -112,6 +113,7 @@ struct SettingsView: View {
     @EnvironmentObject private var store: AppStore
     @State private var healthResult: String?
     @State private var isTestingHealth = false
+    @FocusState private var fieldFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -120,10 +122,16 @@ struct SettingsView: View {
                     TextField(store.tr("عنوان الخادم (مثال: https://example.com)",
                                        "Server URL (e.g. https://example.com)"),
                               text: $store.settings.serverURL)
+                        .focused($fieldFocused)
+                        .submitLabel(.done)
+                        .onSubmit { fieldFocused = false }
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     SecureField(store.tr("مفتاح API", "API key"), text: $store.settings.apiKey)
+                        .focused($fieldFocused)
+                        .submitLabel(.done)
+                        .onSubmit { fieldFocused = false }
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     Button {
@@ -221,8 +229,17 @@ struct SettingsView: View {
                     Text(store.tr("عن التطبيق", "About"))
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle(store.tr("الإعدادات", "Settings"))
             .toolbarColorScheme(.dark, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) { BackToHomeButton() }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button(store.tr("تم", "Done")) { fieldFocused = false }
+                        .bold()
+                }
+            }
         }
     }
 

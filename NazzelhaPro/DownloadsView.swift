@@ -26,6 +26,9 @@ struct DownloadsView: View {
             }
             .navigationTitle(store.tr("التحميلات", "Downloads"))
             .toolbarColorScheme(.dark, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) { BackToHomeButton() }
+            }
         }
     }
 
