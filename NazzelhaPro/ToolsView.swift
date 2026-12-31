@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 /// صفحة الأدوات: يوتيوب بدون إعلانات، تحويل الصيغ، ضغط الفيديو،

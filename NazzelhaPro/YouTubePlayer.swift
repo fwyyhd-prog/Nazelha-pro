@@ -2,6 +2,7 @@ import AVFoundation
 import AVKit
 import MediaPlayer
 import SwiftUI
+import UIKit
 import WebKit
 
 /// مشغّل أصلي يعمل في الخلفية ومع إطفاء الشاشة، مع تحكم شاشة القفل.

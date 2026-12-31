@@ -115,7 +115,9 @@ enum ConvertEngine {
         let timer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { _ in
             progress(Double(session.progress))
         }
-        await session.export()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            session.exportAsynchronously { continuation.resume() }
+        }
         timer.invalidate()
         progress(1)
         if session.status == .completed {
