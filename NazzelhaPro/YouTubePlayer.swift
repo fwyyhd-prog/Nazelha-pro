@@ -176,7 +176,7 @@ final class BackgroundPlayer: ObservableObject {
         guard let player, let item = player.currentItem else { return }
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: title.isEmpty ? "أزهلني" : title,
-            MPMediaItemPropertyArtist: "أزهلني — يوتيوب بدون إعلانات",
+            MPMediaItemPropertyArtist: "أزهلني",
             MPNowPlayingInfoPropertyPlaybackRate: player.rate,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: item.currentTime().seconds
         ]
@@ -232,6 +232,7 @@ struct YouTubePlayView: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var showBrowser = false
+    @State private var embedID: String?
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -242,6 +243,9 @@ struct YouTubePlayView: View {
                     VStack(spacing: 18) {
                         header
                         linkCard
+                        if let embedID {
+                            embedSection(embedID)
+                        }
                         if isLoading {
                             ProgressView { Text("جارٍ الاستخراج من الخادم…") }
                                 .tint(.white).foregroundStyle(.white)
@@ -264,7 +268,7 @@ struct YouTubePlayView: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
             }
-            .navigationTitle("يوتيوب بدون إعلانات")
+            .navigationTitle("يوتيوب — مشاهدة رسمية")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarColorScheme(.dark, for: .navigationBar)
             .toolbar {
@@ -280,7 +284,7 @@ struct YouTubePlayView: View {
                 YouTubeBrowserView { link in
                     urlText = link
                     showBrowser = false
-                    Task { await extract() }
+                    embedID = Self.videoID(from: link)
                 }
                 .environmentObject(store)
             }
@@ -302,7 +306,7 @@ struct YouTubePlayView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text("يوتيوب على مزاجك")
                     .font(.title2.bold()).foregroundStyle(.white)
-                Text("بدون إعلانات • يشتغل في الخلفية • تحكم من شاشة القفل")
+                Text("مشاهدة رسمية داخل التطبيق — التحميل للمملوك/المصرح فقط")
                     .font(.subheadline).foregroundStyle(.white.opacity(0.7))
             }
             Spacer()
@@ -334,12 +338,57 @@ struct YouTubePlayView: View {
             }
             Button {
                 focused = false
-                Task { await extract() }
+                embedID = Self.videoID(from: urlText)
+                if embedID == nil {
+                    errorMessage = "provider_blocked: تعذر التعرف على معرف الفيديو من الرابط."
+                } else {
+                    errorMessage = nil
+                }
             } label: {
-                Label("استخراج وتشغيل", systemImage: "play.fill")
+                Label("مشاهدة رسمية", systemImage: "play.fill")
             }
             .buttonStyle(PrimaryButtonStyle(enabled: !urlText.isEmpty && !isLoading))
             .disabled(urlText.trimmingCharacters(in: .whitespaces).isEmpty || isLoading)
+        }
+        .padding(18).cardStyle()
+    }
+
+
+    static func videoID(from link: String) -> String? {
+        let trimmed = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed) else { return nil }
+        if url.host?.contains("youtu.be") == true {
+            let id = url.lastPathComponent
+            return id.isEmpty ? nil : id
+        }
+        if let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?.first(where: { $0.name == "v" })?.value, !query.isEmpty {
+            return query
+        }
+        let parts = url.pathComponents.filter { $0 != "/" }
+        if let index = parts.firstIndex(where: { ["shorts", "embed", "live"].contains($0) }),
+           index + 1 < parts.count {
+            return parts[index + 1]
+        }
+        return nil
+    }
+
+    private func embedSection(_ id: String) -> some View {
+        VStack(spacing: 12) {
+            YouTubeEmbedView(videoID: id)
+                .frame(height: 220)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            if let url = URL(string: "https://www.youtube.com/watch?v=\(id)") {
+                Link(destination: url) {
+                    Label("فتح في يوتيوب", systemImage: "arrow.up.forward.app")
+                        .font(.subheadline.bold()).foregroundStyle(.white)
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                        .background(Color.red.opacity(0.85)).clipShape(Capsule())
+                }
+            }
+            Text("مشاهدة رسمية مرئية عبر مشغّل يوتيوب المضمّن. لا تنزيل ولا تشغيل خلفية ليوتيوب؛ الخلفية للوسائط المحلية المصرحة في المكتبة.")
+                .font(.caption).foregroundStyle(.white.opacity(0.65))
+                .multilineTextAlignment(.center)
         }
         .padding(18).cardStyle()
     }
@@ -443,7 +492,7 @@ struct YouTubePlayView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("تصفح يوتيوب داخل أزهلني")
                         .font(.headline).foregroundStyle(.white)
-                    Text("حجب إعلانات مدمج — افتح أي فيديو واضغط «تشغيل بدون إعلانات»")
+                    Text("تصفح رسمي — افتح أي فيديو واضغط «مشاهدة رسمية»")
                         .font(.caption).foregroundStyle(.white.opacity(0.65))
                 }
                 Spacer()
@@ -488,7 +537,26 @@ struct YouTubePlayView: View {
     }
 }
 
-// MARK: - متصفح يوتيوب المدمج مع حجب الإعلانات
+
+/// مشغّل يوتيوب الرسمي المضمّن (IFrame) — مرئي دائمًا.
+struct YouTubeEmbedView: UIViewRepresentable {
+    let videoID: String
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        config.allowsPictureInPictureMediaPlayback = true
+        let webView = WKWebView(frame: .zero, configuration: config)
+        if let url = URL(string: "https://www.youtube.com/embed/\(videoID)?playsinline=1&rel=0") {
+            webView.load(URLRequest(url: url))
+        }
+        return webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
+// MARK: - متصفح يوتيوب الرسمي
 
 struct YouTubeBrowserView: View {
     @Environment(\.dismiss) private var dismiss
@@ -519,7 +587,7 @@ struct YouTubeBrowserView: View {
                                 onPlay(url)
                             }
                         } label: {
-                            Label("تشغيل بدون إعلانات + خلفية", systemImage: "play.fill")
+                            Label("مشاهدة رسمية", systemImage: "play.fill")
                                 .bold()
                         }
                         .disabled(!(currentURL?.absoluteString.contains("watch") ?? false)
@@ -544,7 +612,6 @@ struct YouTubeWebView: UIViewRepresentable {
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
         webView.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
-        AdBlockRules.install(into: webView.configuration.userContentController)
         if let url = URL(string: "https://m.youtube.com") {
             webView.load(URLRequest(url: url))
         }

@@ -1896,7 +1896,7 @@ def extract(payload: ExtractRequest, request: Request,
     if is_youtube(url):
         lowered_yt = ytdlp_error.lower()
         if "not a bot" in lowered_yt or "confirm you" in lowered_yt:
-            detail = ("يوتيوب يمنع استخراج هذا الفيديو من IP الخادم (فحص البوت)، "
+            detail = ("provider_blocked: يوتيوب يمنع استخراج هذا الفيديو من IP الخادم (فحص البوت)، "
                       "ولا يوجد مسار موثوق ومصرح به لتجاوز هذا الحجب. "
                       "شاهد الفيديو رسميًا داخل التطبيق من أيقونة يوتيوب، "
                       "والتحميل يعمل للمحتوى المملوك أو المصرح به من بقية المصادر.")

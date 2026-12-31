@@ -159,7 +159,7 @@ struct HomeView: View {
                     Text(store.tr("أزهلني", "Azhalni"))
                         .font(.largeTitle.bold())
                         .foregroundStyle(.white)
-                    Text(store.tr("حمّل وشغّل وحوّل من أي رابط — بدون علامة مائية وبدون إعلانات",
+                    Text(store.tr("حمّل وشغّل وحوّل المحتوى المملوك أو المصرح به",
                                   "Download, play and convert from any link"))
                         .font(.subheadline)
                         .foregroundStyle(.white.opacity(0.65))
@@ -185,7 +185,7 @@ struct HomeView: View {
                 IconTile(title: "يوتيوب", symbol: "play.rectangle.fill",
                          colors: [Color(red: 0.85, green: 0.05, blue: 0.10),
                                   Color(red: 0.55, green: 0.02, blue: 0.05)],
-                         subtitle: "بدون إعلانات")
+                         subtitle: "مشاهدة رسمية")
             }
             .buttonStyle(.plain)
             Button { showConvert = true } label: {

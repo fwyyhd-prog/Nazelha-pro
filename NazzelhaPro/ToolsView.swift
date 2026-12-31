@@ -3,7 +3,7 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// صفحة الأدوات: يوتيوب بدون إعلانات، تحويل الصيغ، ضغط الفيديو،
+/// صفحة الأدوات: يوتيوب — مشاهدة رسمية، تحويل الصيغ، ضغط الفيديو،
 /// العودة للكونتينر — مرتبة بلاطات ملونة واضحة.
 struct ToolsView: View {
     @EnvironmentObject private var store: AppStore
@@ -21,8 +21,8 @@ struct ToolsView: View {
                     VStack(spacing: 20) {
                         header
                         LazyVGrid(columns: columns, spacing: 14) {
-                            toolCard(title: "يوتيوب بدون إعلانات",
-                                     subtitle: "تشغيل + خلفية + قفل",
+                            toolCard(title: "يوتيوب — مشاهدة رسمية",
+                                     subtitle: "مشاهدة رسمية + فتح الرابط",
                                      symbol: "play.rectangle.fill",
                                      colors: [Color(red: 0.85, green: 0.05, blue: 0.10),
                                               Color(red: 0.55, green: 0.02, blue: 0.05)]) {
@@ -369,7 +369,7 @@ struct ConvertView: View {
             try FileManager.default.copyItem(at: url, to: copy)
             adopt(copy, displayName: url.deletingPathExtension().lastPathComponent)
         } catch {
-            statusMessage = "تعذر قراءة الملف: \(error.localizedDescription)"
+            statusMessage = "اخترت الملف لكن فشل نسخه إلى مساحة التطبيق: \(error.localizedDescription)"
         }
     }
 
@@ -390,7 +390,7 @@ struct ConvertView: View {
             try data.write(to: copy)
             adopt(copy, displayName: "من الصور")
         } catch {
-            statusMessage = "تعذر قراءة العنصر من الصور: \(error.localizedDescription)"
+            statusMessage = "اخترت العنصر لكن فشل نسخه من الصور: \(error.localizedDescription)"
         }
         photoItem = nil
     }
@@ -509,7 +509,7 @@ struct DocumentPickerView: UIViewControllerRepresentable {
 
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
         let picker = UIDocumentPickerViewController(
-            forOpeningContentTypes: [.item, .data, .movie, .audio, .image],
+            forOpeningContentTypes: [.item],
             asCopy: true)
         picker.delegate = context.coordinator
         picker.allowsMultipleSelection = false
