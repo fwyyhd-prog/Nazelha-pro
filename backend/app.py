@@ -316,6 +316,14 @@ def _proxy_for(url: str):
     return None
 
 
+def _impersonate_option() -> dict:
+    try:
+        from yt_dlp.networking.impersonate import ImpersonateTarget
+        return {"impersonate": ImpersonateTarget.from_str("chrome")}
+    except Exception:
+        return {}
+
+
 def ytdlp_options(extra: dict | None = None, url: str = "") -> dict:
     options = {
         "quiet": True,
@@ -331,6 +339,8 @@ def ytdlp_options(extra: dict | None = None, url: str = "") -> dict:
         # لا نفرض UA آيفون على عملاء يوتيوب (tv/android_vr...) — عدم
         # التطابق يرفع احتمال فحص البوت؛ yt-dlp يضع UA العميل الصحيح
         **({} if is_youtube(url) else {"http_headers": {"User-Agent": USER_AGENT}}),
+        # محاكاة متصفح لغير يوتيوب: X يرجع 403 بدونها (مثبت بالاختبار)
+        **({} if is_youtube(url) else _impersonate_option()),
         # يوتيوب الحديث يحتاج محرك JS (deno) لحل تحديات المشغّل؛
         # بدونه تختفي أغلب الصيغ أو يفشل الاستخراج كليًا
         "js_runtimes": {"deno": {}},
