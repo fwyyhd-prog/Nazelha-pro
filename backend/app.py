@@ -313,9 +313,6 @@ def _proxy_for(url: str):
     explicit = os.environ.get("PROXY_URL", "").strip()
     if explicit:
         return explicit
-    warp = os.environ.get("WARP_PROXY", "").strip()
-    if warp and (is_youtube(url) or host_is(url, "soundcloud.com")):
-        return warp
     return None
 
 
@@ -327,8 +324,7 @@ def ytdlp_options(extra: dict | None = None, url: str = "") -> dict:
         "socket_timeout": 30,
         "retries": 5,
         "fragment_retries": 5,
-        # بروكسي: PROXY_URL من بيئة الخادم (قرار صاحبه) أولًا، وإلا
-        # نفق WARP المجاني ليوتيوب/ساوندكلاود (IP مركز البيانات محجوب)
+        # بروكسي اختياري من بيئة الخادم فقط (قرار صاحب الخادم)
         **({"proxy": _proxy_for(url)} if _proxy_for(url) else {}),
         **({"cookiefile": youtube_cookies_file()}
            if is_youtube(url) and youtube_cookies_file() else {}),
@@ -1784,6 +1780,18 @@ def _run_selftest() -> None:
         except Exception as error:
             result["hls"] = {"ok": False,
                              "error": str(error).replace("\n", " ")[:120]}
+        for name, test_url in (
+            ("tiktok", "https://www.tiktok.com/@desi.public.62/video/7721751720421854484"),
+            ("instagram", "https://www.instagram.com/reel/DEKjvfGpe1N/"),
+            ("x", "https://x.com/NASA/status/2113776971603689874"),
+        ):
+            try:
+                info = ytdlp_extract(test_url, use_cache=False)
+                result[name] = {"ok": bool(info.get("formats")),
+                                "formats": len(info.get("formats") or [])}
+            except Exception as error:
+                result[name] = {"ok": False,
+                                "error": str(error).replace("\n", " ")[:120]}
         with _SELFTEST_LOCK:
             _SELFTEST.clear()
             _SELFTEST.update(result)
@@ -1809,7 +1817,6 @@ def health(selftest: int = 0):
         "pot_provider": pot_provider_up(),
         "youtube_cookies_configured": bool(youtube_cookies_file()),
         "proxy_configured": bool(os.environ.get("PROXY_URL", "").strip()),
-        "warp_proxy_active": bool(os.environ.get("WARP_PROXY", "").strip()),
         "selftest": dict(_SELFTEST),
     }
 
@@ -1879,9 +1886,10 @@ def extract(payload: ExtractRequest, request: Request,
     if is_youtube(url):
         lowered_yt = ytdlp_error.lower()
         if "not a bot" in lowered_yt or "confirm you" in lowered_yt:
-            detail = ("يوتيوب حجب IP الخادم بفحص البوت رغم تجربة كل العملاء وPO token "
-                      "(الفيديو ليس خاصًا). التحميل من بقية المنصات يعمل. "
-                      "لفتح يوتيوب: كوكيز حساب يوتيوب على الخادم أو بروكسي سكني — قرارك.")
+            detail = ("يوتيوب يمنع استخراج هذا الفيديو من IP الخادم (فحص البوت)، "
+                      "ولا يوجد مسار موثوق ومصرح به لتجاوز هذا الحجب. "
+                      "شاهد الفيديو رسميًا داخل التطبيق من أيقونة يوتيوب، "
+                      "والتحميل يعمل للمحتوى المملوك أو المصرح به من بقية المصادر.")
         elif "private video" in lowered_yt or "this video is private" in lowered_yt:
             detail = "هذا الفيديو خاص فعلًا، فلا يمكن استخراجه."
         elif "age" in lowered_yt:
@@ -2158,7 +2166,7 @@ def stream(url: str, format_id: str, request: Request,
         headers["Range"] = range_header
     proxy = _proxy_for(url)
     if proxy:
-        # رابط الصيغة مرتبط بـIP الخروج (WARP): البث عبر نفس البروكسي
+        # رابط الصيغة مرتبط بـIP الخروج: البث عبر نفس البروكسي
         session = cffi_session()
         try:
             response = session.get(
