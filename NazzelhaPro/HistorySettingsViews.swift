@@ -217,7 +217,7 @@ struct SettingsView: View {
 
                 Section {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("نزّلها Pro — Nazzelha Pro")
+                        Text("أزهلني — Azhalni")
                             .font(.headline)
                         Text(store.tr("يقبل أي رابط: ملفات مباشرة بأي نوع، منصات التواصل، أي صفحة ويب، وبث HLS/DASH عبر خادمك. يفضّل دائمًا المصدر الأصلي بدون علامة مائية متى توفر، ولا يقصّ أو يعالج الفيديو لإخفاء علامة مطبوعة. المحتوى المحمي بـ DRM أو خلف تسجيل دخول/دفع لا يمكن استخراجه. نزّل فقط المحتوى الذي تملك حق تنزيله.",
                                       "Accepts any link: direct files of any type, social platforms, any web page, and HLS/DASH streams via your server. Always prefers the original source without a watermark when available, and never crops or processes video to hide a printed watermark. DRM-protected or login/paywalled content cannot be extracted. Only download content you have the right to download."))

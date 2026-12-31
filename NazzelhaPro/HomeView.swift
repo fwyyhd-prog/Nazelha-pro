@@ -14,6 +14,9 @@ struct HomeView: View {
     @State private var showDuplicateAlert = false
     @State private var confirmedDuplicateURL: String?
     @State private var showBatch = false
+    @State private var showYouTube = false
+    @State private var showConvert = false
+    @State private var showHistory = false
     @State private var batchText: String = ""
     @State private var isBatchRunning = false
     @State private var batchStatus: String?
@@ -37,11 +40,12 @@ struct HomeView: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                Theme.background.ignoresSafeArea()
+                Theme.auroraBackground
                 ScrollView {
                     VStack(spacing: 20) {
                         header
-                        platformChips
+                        featureDock
+                        platformGrid
                         if clipboardHasURL && urlText.isEmpty {
                             clipboardBanner
                         }
@@ -107,6 +111,15 @@ struct HomeView: View {
             confirmedDuplicateURL = newValue
             Task { await performExtract() }
         }
+        .sheet(isPresented: $showYouTube) {
+            YouTubePlayView().environmentObject(store)
+        }
+        .sheet(isPresented: $showConvert) {
+            ConvertView(mode: .convert).environmentObject(store)
+        }
+        .sheet(isPresented: $showHistory) {
+            HistoryView().environmentObject(store)
+        }
         .alert(store.tr("رابط مكرر", "Duplicate link"), isPresented: $showDuplicateAlert) {
             Button(store.tr("تنزيل مجددًا", "Download again")) {
                 confirmedDuplicateURL = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -141,11 +154,11 @@ struct HomeView: View {
                         .foregroundStyle(.white)
                 }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(store.tr("نزّلها Pro", "Nazzelha Pro"))
+                    Text(store.tr("أزهلني", "Azhalni"))
                         .font(.largeTitle.bold())
                         .foregroundStyle(.white)
-                    Text(store.tr("حمّل من أي رابط: فيديو وصوت وصور وملفات بدقة عالية",
-                                  "Download from any link: video, audio, photos and files"))
+                    Text(store.tr("حمّل وشغّل وحوّل من أي رابط — بدون علامة مائية وبدون إعلانات",
+                                  "Download, play and convert from any link"))
                         .font(.subheadline)
                         .foregroundStyle(.white.opacity(0.65))
                 }
@@ -163,25 +176,69 @@ struct HomeView: View {
         }
     }
 
-    private var platformChips: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
-                ForEach(PlatformDetector.supported, id: \.name) { platform in
-                    HStack(spacing: 6) {
-                        Image(systemName: platform.symbol)
-                        Text(platform.name)
-                            .font(.footnote.bold())
-                    }
-                    .foregroundStyle(.white.opacity(0.9))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Theme.card)
-                    .clipShape(Capsule())
-                    .overlay(Capsule().stroke(Theme.cardStroke, lineWidth: 1))
+    /// رصيف المميزات الكبرى — أول ما يراه المستخدم بعد العنوان.
+    private var featureDock: some View {
+        HStack(spacing: 6) {
+            Button { showYouTube = true } label: {
+                IconTile(title: "يوتيوب", symbol: "play.rectangle.fill",
+                         colors: [Color(red: 0.85, green: 0.05, blue: 0.10),
+                                  Color(red: 0.55, green: 0.02, blue: 0.05)],
+                         subtitle: "بدون إعلانات")
+            }
+            .buttonStyle(.plain)
+            Button { showConvert = true } label: {
+                IconTile(title: "تحويل الصيغ", symbol: "arrow.triangle.2.circlepath",
+                         colors: [Theme.violet, Theme.magenta],
+                         subtitle: "أكبر عدد صيغ")
+            }
+            .buttonStyle(.plain)
+            Button { store.selectedTab = 2 } label: {
+                IconTile(title: "المكتبة", symbol: "folder.fill",
+                         colors: [Color(red: 0.98, green: 0.65, blue: 0.10),
+                                  Color(red: 0.90, green: 0.40, blue: 0.05)],
+                         subtitle: "مجلدات وقوائم")
+            }
+            .buttonStyle(.plain)
+            Button { showHistory = true } label: {
+                IconTile(title: "السجل", symbol: "clock.arrow.circlepath",
+                         colors: [Color(red: 0.25, green: 0.60, blue: 1.0),
+                                  Color(red: 0.10, green: 0.35, blue: 0.85)],
+                         subtitle: "روابطك السابقة")
+            }
+            .buttonStyle(.plain)
+            Button { store.returnToContainer() } label: {
+                IconTile(title: "الكونتينر", symbol: "square.grid.2x2.fill",
+                         colors: [Color(red: 0.15, green: 0.80, blue: 0.55),
+                                  Color(red: 0.05, green: 0.55, blue: 0.40)],
+                         subtitle: "عودة سريعة")
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.vertical, 8)
+        .padding(.horizontal, 6)
+        .cardStyle()
+    }
+
+    /// شبكة المنصات مرتبة بالأكثر استخدامًا، كل بلاطة بلون هويتها.
+    private var platformGrid: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles").foregroundStyle(Theme.amber)
+                Text(store.tr("المنصات المدعومة", "Supported platforms"))
+                    .font(.headline).foregroundStyle(.white)
+                Spacer()
+                Text(store.tr("الصق الرابط وسنتعرف عليها", "Paste a link, we detect it"))
+                    .font(.caption).foregroundStyle(.white.opacity(0.55))
+            }
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4),
+                      spacing: 6) {
+                ForEach(PlatformDetector.tiles) { tile in
+                    IconTile(title: tile.name, symbol: tile.symbol, colors: tile.colors)
                 }
             }
-            .padding(.horizontal, 2)
         }
+        .padding(16)
+        .cardStyle()
     }
 
     private var clipboardBanner: some View {

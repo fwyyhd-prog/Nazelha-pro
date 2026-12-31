@@ -28,8 +28,8 @@ struct ContentView: View {
             LibraryView()
                 .tabItem { Label(store.tr("المكتبة", "Library"), systemImage: "folder.fill") }
                 .tag(2)
-            HistoryView()
-                .tabItem { Label(store.tr("السجل", "History"), systemImage: "clock.arrow.circlepath") }
+            ToolsView()
+                .tabItem { Label(store.tr("الأدوات", "Tools"), systemImage: "wand.and.stars") }
                 .tag(3)
             SettingsView()
                 .tabItem { Label(store.tr("الإعدادات", "Settings"), systemImage: "gearshape.fill") }

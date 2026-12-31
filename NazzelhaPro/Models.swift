@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 
 // MARK: - أنواع الوسائط
 
@@ -200,6 +201,10 @@ struct DownloadItem: Identifiable, Codable, Hashable {
     var isFavorite: Bool
     var errorMessage: String?
     var createdAt: Date
+    /// مجلد المكتبة (اختياري — توافق مع بيانات النسخ القديمة)
+    var folderID: UUID?
+    /// قوائم التشغيل التي ينتمي لها العنصر
+    var playlistIDs: [UUID]?
 
     init(title: String, sourceURL: String, remoteURL: String,
          formatLabel: String, kind: MediaKind, ext: String,
@@ -244,7 +249,7 @@ struct HistoryEntry: Identifiable, Codable, Hashable {
 // MARK: - الإعدادات
 
 struct AppSettings: Codable {
-    var serverURL: String = ""
+    var serverURL: String = "https://nazelha-pro.onrender.com"
     var apiKey: String = ""
     /// highest | balanced | audio
     var defaultQuality: String = "highest"
@@ -424,4 +429,79 @@ extension ExtractResult {
     var hasCleanFormat: Bool {
         formats.contains { $0.watermark == .clean }
     }
+}
+
+
+// MARK: - مجلدات وقوائم تشغيل المكتبة
+
+struct LibraryFolder: Identifiable, Codable, Hashable {
+    var id: UUID
+    var name: String
+    var symbol: String
+    var createdAt: Date
+    init(name: String, symbol: String = "folder.fill") {
+        self.id = UUID(); self.name = name; self.symbol = symbol; self.createdAt = Date()
+    }
+}
+
+struct Playlist: Identifiable, Codable, Hashable {
+    var id: UUID
+    var name: String
+    var createdAt: Date
+    init(name: String) {
+        self.id = UUID(); self.name = name; self.createdAt = Date()
+    }
+}
+
+// MARK: - بلاطات المنصات بألوان هوياتها
+
+struct PlatformTile: Identifiable {
+    let name: String
+    let symbol: String
+    let colors: [Color]
+    var id: String { name }
+}
+
+extension PlatformDetector {
+    /// ترتيب مقصود: الأكثر استخدامًا أولًا، ثم بقية المنصات، ثم الروابط العامة.
+    static let tiles: [PlatformTile] = [
+        PlatformTile(name: "YouTube", symbol: "play.rectangle.fill",
+                     colors: [Color(red: 0.85, green: 0.05, blue: 0.10), Color(red: 0.55, green: 0.02, blue: 0.05)]),
+        PlatformTile(name: "TikTok", symbol: "music.note",
+                     colors: [Color(red: 0.10, green: 0.85, blue: 0.85), Color(red: 0.95, green: 0.15, blue: 0.40)]),
+        PlatformTile(name: "Instagram", symbol: "camera.fill",
+                     colors: [Color(red: 0.98, green: 0.65, blue: 0.10), Color(red: 0.85, green: 0.15, blue: 0.45), Color(red: 0.45, green: 0.20, blue: 0.85)]),
+        PlatformTile(name: "X", symbol: "at",
+                     colors: [Color(red: 0.25, green: 0.25, blue: 0.30), Color.black]),
+        PlatformTile(name: "Snapchat", symbol: "ghost.fill",
+                     colors: [Color(red: 0.98, green: 0.85, blue: 0.10), Color(red: 0.95, green: 0.65, blue: 0.05)]),
+        PlatformTile(name: "Facebook", symbol: "person.2.fill",
+                     colors: [Color(red: 0.15, green: 0.45, blue: 0.95), Color(red: 0.05, green: 0.25, blue: 0.70)]),
+        PlatformTile(name: "Threads", symbol: "at.circle.fill",
+                     colors: [Color(red: 0.35, green: 0.35, blue: 0.40), Color.black]),
+        PlatformTile(name: "Pinterest", symbol: "pin.fill",
+                     colors: [Color(red: 0.90, green: 0.10, blue: 0.20), Color(red: 0.60, green: 0.05, blue: 0.15)]),
+        PlatformTile(name: "Twitch", symbol: "gamecontroller.fill",
+                     colors: [Color(red: 0.60, green: 0.35, blue: 0.98), Color(red: 0.35, green: 0.15, blue: 0.75)]),
+        PlatformTile(name: "Reddit", symbol: "bubble.left.fill",
+                     colors: [Color(red: 0.98, green: 0.40, blue: 0.10), Color(red: 0.80, green: 0.25, blue: 0.05)]),
+        PlatformTile(name: "SoundCloud", symbol: "cloud.fill",
+                     colors: [Color(red: 0.98, green: 0.55, blue: 0.10), Color(red: 0.90, green: 0.35, blue: 0.05)]),
+        PlatformTile(name: "Vimeo", symbol: "video.fill",
+                     colors: [Color(red: 0.10, green: 0.70, blue: 0.90), Color(red: 0.05, green: 0.45, blue: 0.75)]),
+        PlatformTile(name: "LinkedIn", symbol: "briefcase.fill",
+                     colors: [Color(red: 0.05, green: 0.45, blue: 0.75), Color(red: 0.02, green: 0.30, blue: 0.55)]),
+        PlatformTile(name: "Tumblr", symbol: "textformat",
+                     colors: [Color(red: 0.20, green: 0.30, blue: 0.50), Color(red: 0.10, green: 0.15, blue: 0.30)]),
+        PlatformTile(name: "Dailymotion", symbol: "play.circle.fill",
+                     colors: [Color(red: 0.10, green: 0.75, blue: 0.85), Color(red: 0.05, green: 0.40, blue: 0.65)]),
+        PlatformTile(name: "Bilibili", symbol: "tv.fill",
+                     colors: [Color(red: 0.95, green: 0.45, blue: 0.65), Color(red: 0.85, green: 0.30, blue: 0.50)]),
+        PlatformTile(name: "رابط مباشر", symbol: "link",
+                     colors: [Color(red: 0.15, green: 0.80, blue: 0.55), Color(red: 0.05, green: 0.55, blue: 0.40)]),
+        PlatformTile(name: "بث HLS/DASH", symbol: "antenna.radiowaves.left.and.right",
+                     colors: [Color(red: 0.55, green: 0.30, blue: 0.98), Color(red: 0.35, green: 0.15, blue: 0.75)]),
+        PlatformTile(name: "أي رابط ويب", symbol: "globe",
+                     colors: [Color(red: 0.25, green: 0.60, blue: 1.0), Color(red: 0.10, green: 0.35, blue: 0.85)]),
+    ]
 }

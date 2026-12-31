@@ -1176,3 +1176,59 @@ async def convert(background: BackgroundTasks,
     background.add_task(shutil.rmtree, workdir, ignore_errors=True)
     return FileResponse(dst, filename=f"{base}.{target}",
                         media_type=CONVERT_MEDIA_TYPES[target])
+
+
+# ------------------------------------------------- بث للمشغّل الأصلي
+
+from fastapi.responses import StreamingResponse
+
+
+@app.get("/stream")
+def stream(url: str, format_id: str, request: Request,
+           x_api_key: str | None = Header(default=None)):
+    """يمرّر بث الصيغة المطلوبة للمشغّل الأصلي في التطبيق (تشغيل فوري
+    وخلفية وشاشة قفل) مع تمرير Range للتنقل داخل الفيديو.
+    الصيغ المدمجة (فيديو+صوت) فقط؛ الدمج يبقى عبر /fetch."""
+    require_auth(x_api_key)
+    url = validate_url(url)
+    if "+" in format_id:
+        raise HTTPException(status_code=400,
+                            detail="البث الفوري للصيغ المدمجة فقط؛ اختر جودة مدمجة أو نزّل الملف.")
+    info = ytdlp_extract(url)
+    fmt = next((f for f in (info.get("formats") or [])
+                if str(f.get("format_id")) == format_id and f.get("url")), None)
+    if fmt is None and info.get("url"):
+        fmt = info
+    if fmt is None:
+        raise HTTPException(status_code=422, detail="لم تُوجد الصيغة المطلوبة للبث.")
+    direct = fmt["url"]
+    headers = {"User-Agent": USER_AGENT}
+    range_header = request.headers.get("range")
+    if range_header:
+        headers["Range"] = range_header
+    upstream = urllib.request.Request(direct, headers=headers)
+    try:
+        response = urllib.request.urlopen(upstream, timeout=30)
+    except Exception as error:
+        raise HTTPException(status_code=502,
+                            detail=f"تعذر فتح البث من المصدر: {error}")
+    out_headers = {}
+    for key in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"):
+        value = response.headers.get(key)
+        if value:
+            out_headers[key] = value
+    out_headers.setdefault("Accept-Ranges", "bytes")
+
+    def chunks():
+        try:
+            while True:
+                data = response.read(256 * 1024)
+                if not data:
+                    break
+                yield data
+        finally:
+            response.close()
+
+    return StreamingResponse(chunks(), status_code=response.status,
+                             headers=out_headers,
+                             media_type=out_headers.get("Content-Type", "video/mp4"))

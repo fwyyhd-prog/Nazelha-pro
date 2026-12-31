@@ -9,11 +9,20 @@ struct LibraryView: View {
     @State private var favoritesOnly = false
     @State private var selectedItem: DownloadItem?
     @State private var showDeleteAllConfirm = false
+    @State private var selectedFolderID: UUID?
+    @State private var selectedPlaylistID: UUID?
+    @State private var showNewFolder = false
+    @State private var showNewPlaylist = false
+    @State private var newName = ""
+    @State private var playingPlaylist: Playlist?
 
     private var completedItems: [DownloadItem] {
         store.items.filter { item in
             guard item.status == .completed else { return false }
             if favoritesOnly && !item.isFavorite { return false }
+            if let selectedFolderID, item.folderID != selectedFolderID { return false }
+            if let selectedPlaylistID,
+               !(item.playlistIDs ?? []).contains(selectedPlaylistID) { return false }
             if !searchText.isEmpty
                 && !item.title.localizedCaseInsensitiveContains(searchText) { return false }
             return true
@@ -23,9 +32,11 @@ struct LibraryView: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                Theme.background.ignoresSafeArea()
+                Theme.auroraBackground
                 VStack(spacing: 14) {
                     storageHeader
+                    foldersBar
+                    playlistsBar
                     if completedItems.isEmpty {
                         emptyState
                     } else {
@@ -57,6 +68,20 @@ struct LibraryView: View {
                     }
                 }
             }
+            .alert("مجلد جديد", isPresented: $showNewFolder) {
+                TextField("اسم المجلد", text: $newName)
+                Button("إنشاء") { store.createFolder(name: newName); newName = "" }
+                Button("إلغاء", role: .cancel) { newName = "" }
+            }
+            .alert("قائمة تشغيل جديدة", isPresented: $showNewPlaylist) {
+                TextField("اسم القائمة", text: $newName)
+                Button("إنشاء") { store.createPlaylist(name: newName); newName = "" }
+                Button("إلغاء", role: .cancel) { newName = "" }
+            }
+            .sheet(item: $playingPlaylist) { playlist in
+                PlaylistPlayerView(playlist: playlist)
+                    .environmentObject(store)
+            }
             .sheet(item: $selectedItem) { item in
                 MediaPlayerView(item: item)
                     .environmentObject(store)
@@ -72,6 +97,98 @@ struct LibraryView: View {
                 Button(store.tr("إلغاء", "Cancel"), role: .cancel) { }
             }
         }
+    }
+
+
+    private var foldersBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                filterChip(title: "الكل", symbol: "square.grid.2x2.fill",
+                           selected: selectedFolderID == nil && selectedPlaylistID == nil) {
+                    selectedFolderID = nil; selectedPlaylistID = nil
+                }
+                ForEach(store.folders) { folder in
+                    filterChip(title: folder.name, symbol: folder.symbol,
+                               selected: selectedFolderID == folder.id) {
+                        selectedFolderID = selectedFolderID == folder.id ? nil : folder.id
+                        selectedPlaylistID = nil
+                    }
+                    .contextMenu {
+                        Button(role: .destructive) {
+                            store.deleteFolder(folder)
+                            if selectedFolderID == folder.id { selectedFolderID = nil }
+                        } label: { Label("حذف المجلد", systemImage: "trash") }
+                    }
+                }
+                Button {
+                    showNewFolder = true
+                } label: {
+                    Label("مجلد جديد", systemImage: "folder.badge.plus")
+                        .font(.caption.bold())
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .background(Theme.amber.opacity(0.25))
+                        .foregroundStyle(.white).clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 20)
+        }
+    }
+
+    private var playlistsBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(store.playlists) { playlist in
+                    HStack(spacing: 6) {
+                        filterChip(title: playlist.name, symbol: "music.note.list",
+                                   selected: selectedPlaylistID == playlist.id) {
+                            selectedPlaylistID = selectedPlaylistID == playlist.id ? nil : playlist.id
+                            selectedFolderID = nil
+                        }
+                        Button {
+                            playingPlaylist = playlist
+                        } label: {
+                            Image(systemName: "play.circle.fill")
+                                .foregroundStyle(Theme.magenta)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.playlistItems(playlist).isEmpty)
+                    }
+                    .contextMenu {
+                        Button(role: .destructive) {
+                            store.deletePlaylist(playlist)
+                            if selectedPlaylistID == playlist.id { selectedPlaylistID = nil }
+                        } label: { Label("حذف القائمة", systemImage: "trash") }
+                    }
+                }
+                Button {
+                    showNewPlaylist = true
+                } label: {
+                    Label("قائمة تشغيل جديدة", systemImage: "music.note.list")
+                        .font(.caption.bold())
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .background(Theme.magenta.opacity(0.30))
+                        .foregroundStyle(.white).clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 20)
+        }
+    }
+
+    private func filterChip(title: String, symbol: String, selected: Bool,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: symbol)
+                .font(.caption.bold())
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(selected ? Theme.accentGradient
+                                     : LinearGradient(colors: [Color.white.opacity(0.10),
+                                                               Color.white.opacity(0.10)],
+                                                      startPoint: .leading, endPoint: .trailing))
+                .foregroundStyle(.white).clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     private var storageHeader: some View {
@@ -156,6 +273,29 @@ struct LibraryView: View {
                           ? store.tr("إزالة من المفضلة", "Remove from favorites")
                           : store.tr("إضافة للمفضلة", "Add to favorites"),
                           systemImage: item.isFavorite ? "star.slash" : "star")
+                }
+                Menu {
+                    Button("بدون مجلد") { store.assign(item, toFolder: nil) }
+                    ForEach(store.folders) { folder in
+                        Button(folder.name) { store.assign(item, toFolder: folder) }
+                    }
+                } label: {
+                    Label("نقل إلى مجلد", systemImage: "folder")
+                }
+                if !store.playlists.isEmpty {
+                    Menu {
+                        ForEach(store.playlists) { playlist in
+                            Button {
+                                store.togglePlaylist(item, playlist: playlist)
+                            } label: {
+                                Label(playlist.name,
+                                      systemImage: (item.playlistIDs ?? []).contains(playlist.id)
+                                        ? "checkmark.circle.fill" : "music.note.list")
+                            }
+                        }
+                    } label: {
+                        Label("قوائم التشغيل", systemImage: "music.note.list")
+                    }
                 }
                 if item.kind == .video || item.kind == .image {
                     Button {
@@ -330,5 +470,66 @@ struct QuickLookPreview: UIViewControllerRepresentable {
                                previewItemAt index: Int) -> QLPreviewItem {
             url as NSURL
         }
+    }
+}
+
+// MARK: - مشغّل قائمة التشغيل (تشغيل متتابع + خلفية)
+
+struct PlaylistPlayerView: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+    let playlist: Playlist
+    @State private var queuePlayer: AVQueuePlayer?
+    @State private var currentTitle = ""
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color.black.ignoresSafeArea()
+                VStack(spacing: 16) {
+                    if let queuePlayer {
+                        VideoPlayer(player: queuePlayer)
+                            .frame(maxHeight: 320)
+                    } else {
+                        ProgressView().tint(.white)
+                    }
+                    Text(currentTitle)
+                        .font(.headline).foregroundStyle(.white)
+                        .multilineTextAlignment(.center).padding(.horizontal)
+                    Text("\(store.playlistItems(playlist).count) عنصر — تشغيل متتابع يعمل في الخلفية")
+                        .font(.caption).foregroundStyle(.white.opacity(0.6))
+                    Spacer()
+                }
+                .padding(.top, 20)
+            }
+            .navigationTitle(playlist.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarColorScheme(.dark, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("إغلاق") { dismiss() }
+                }
+            }
+            .onAppear { start() }
+            .onDisappear {
+                queuePlayer?.pause()
+                queuePlayer = nil
+            }
+        }
+    }
+
+    private func start() {
+        let items = store.playlistItems(playlist)
+        let playerItems = items.compactMap { item -> AVPlayerItem? in
+            guard let url = store.fileURL(for: item) else { return nil }
+            return AVPlayerItem(url: url)
+        }
+        guard !playerItems.isEmpty else { return }
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        let player = AVQueuePlayer(items: playerItems)
+        queuePlayer = player
+        currentTitle = items.first?.title ?? playlist.name
+        player.play()
     }
 }

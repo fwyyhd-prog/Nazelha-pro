@@ -1,4 +1,6 @@
+import ActivityKit
 import Foundation
+import UIKit
 import Network
 import Photos
 import UserNotifications
@@ -12,6 +14,8 @@ final class AppStore: NSObject, ObservableObject {
     }
     @Published var items: [DownloadItem] = []
     @Published var history: [HistoryEntry] = []
+    @Published var folders: [LibraryFolder] = []
+    @Published var playlists: [Playlist] = []
     @Published var speeds: [UUID: Double] = [:]
     @Published var toastMessage: String?
     @Published var selectedTab: Int = 0
@@ -116,6 +120,16 @@ final class AppStore: NSObject, ObservableObject {
         }
         if let savedHistory = load([HistoryEntry].self, from: "history.json") {
             history = savedHistory
+        }
+        if let savedFolders = load([LibraryFolder].self, from: "folders.json") {
+            folders = savedFolders
+        }
+        if let savedPlaylists = load([Playlist].self, from: "playlists.json") {
+            playlists = savedPlaylists
+        }
+        // قيمة محفوظة فارغة لعنوان الخادم ترجع للافتراضي بدل كسر الاستخراج
+        if settings.serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            settings.serverURL = "https://nazelha-pro.onrender.com"
         }
     }
 
@@ -236,6 +250,9 @@ final class AppStore: NSObject, ObservableObject {
         tasks[id] = task
         lastSample[id] = (item.downloadedBytes, Date())
         update(id: id) { $0.status = .downloading; $0.errorMessage = nil }
+        if let current = items.first(where: { $0.id == id }) {
+            startLiveActivity(for: current)
+        }
         task.resume()
     }
 
@@ -322,6 +339,175 @@ final class AppStore: NSObject, ObservableObject {
         change(&items[index])
     }
 
+
+    // MARK: - مجلدات وقوائم تشغيل
+
+    func createFolder(name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        folders.append(LibraryFolder(name: trimmed))
+        save(folders, to: "folders.json")
+    }
+
+    func deleteFolder(_ folder: LibraryFolder) {
+        folders.removeAll { $0.id == folder.id }
+        for index in items.indices where items[index].folderID == folder.id {
+            items[index].folderID = nil
+        }
+        save(folders, to: "folders.json")
+        persistItems()
+    }
+
+    func assign(_ item: DownloadItem, toFolder folder: LibraryFolder?) {
+        update(id: item.id) { $0.folderID = folder?.id }
+        persistItems()
+    }
+
+    func createPlaylist(name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        playlists.append(Playlist(name: trimmed))
+        save(playlists, to: "playlists.json")
+    }
+
+    func deletePlaylist(_ playlist: Playlist) {
+        playlists.removeAll { $0.id == playlist.id }
+        for index in items.indices {
+            items[index].playlistIDs?.removeAll { $0 == playlist.id }
+        }
+        save(playlists, to: "playlists.json")
+        persistItems()
+    }
+
+    func togglePlaylist(_ item: DownloadItem, playlist: Playlist) {
+        update(id: item.id) { current in
+            var ids = current.playlistIDs ?? []
+            if ids.contains(playlist.id) {
+                ids.removeAll { $0 == playlist.id }
+            } else {
+                ids.append(playlist.id)
+            }
+            current.playlistIDs = ids
+        }
+        persistItems()
+    }
+
+    func playlistItems(_ playlist: Playlist) -> [DownloadItem] {
+        items.filter { $0.status == .completed && ($0.playlistIDs ?? []).contains(playlist.id) }
+    }
+
+    // MARK: - إضافة ملف محلي (ناتج تحويل/ضغط) للمكتبة
+
+    @discardableResult
+    func addLocalFile(at source: URL, title: String, kind: MediaKind, ext: String) -> DownloadItem {
+        var item = DownloadItem(title: title, sourceURL: "محلي",
+                                remoteURL: "", formatLabel: ext.uppercased(),
+                                kind: kind, ext: ext)
+        let fileName = safeFileName(title: title, ext: ext, id: item.id)
+        let destination = downloadsURL.appendingPathComponent(fileName)
+        try? FileManager.default.removeItem(at: destination)
+        do {
+            try FileManager.default.copyItem(at: source, to: destination)
+            var size: Int64 = 0
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: destination.path),
+               let number = attrs[.size] as? NSNumber {
+                size = number.int64Value
+            }
+            item.status = .completed
+            item.progress = 1
+            item.fileName = fileName
+            item.downloadedBytes = size
+            item.totalBytes = size
+        } catch {
+            item.status = .failed
+            item.errorMessage = "تعذر حفظ الملف المحوّل: \(error.localizedDescription)"
+        }
+        items.insert(item, at: 0)
+        persistItems()
+        return item
+    }
+
+    // MARK: - العودة للكونتينر
+
+    /// يرجع لقائمة zKontainer/LiveContainer. إن لم يكن التطبيق داخل
+    /// كونتينر يشرح ذلك بدل زر صامت.
+    func returnToContainer() {
+        let candidates = [
+            "zcontainer://livecontainer-launch?bundle-name=ui",
+            "livecontainer://livecontainer-launch?bundle-name=ui",
+            "livecontainer2://livecontainer-launch?bundle-name=ui",
+            "livecontainer3://livecontainer-launch?bundle-name=ui",
+        ]
+        for candidate in candidates {
+            if let url = URL(string: candidate),
+               UIApplication.shared.canOpenURL(url) {
+                UIApplication.shared.open(url)
+                return
+            }
+        }
+        toastMessage = tr("لم يُعثر على كونتينر (zKontainer/LiveContainer) على هذا الجهاز — الزر يعمل عند تشغيل أزهلني داخله.",
+                          "No container found on this device.")
+    }
+
+    // MARK: - Live Activity (الجزيرة الديناميكية وشاشة القفل)
+
+    private var liveActivities: [UUID: Activity<DownloadActivityAttributes>] = [:]
+    private var lastActivityUpdate: [UUID: Date] = [:]
+
+    var liveActivitiesEnabled: Bool {
+        ActivityAuthorizationInfo().areActivitiesEnabled
+    }
+
+    func startLiveActivity(for item: DownloadItem) {
+        guard liveActivitiesEnabled, liveActivities[item.id] == nil else { return }
+        let attributes = DownloadActivityAttributes(title: item.title)
+        let state = DownloadActivityAttributes.ContentState(
+            progress: item.progress,
+            downloadedText: "\(FormatHelper.bytes(item.downloadedBytes)) / \(FormatHelper.bytes(item.totalBytes))",
+            speedText: "", etaText: "", statusText: item.status.arabicName)
+        do {
+            liveActivities[item.id] = try Activity.request(
+                attributes: attributes,
+                content: ActivityContent(state: state, staleDate: nil))
+        } catch {
+            // التثبيت الجانبي/الكونتينر قد يمنع الامتداد — التقدم داخل
+            // التطبيق والإشعارات يبقيان بديلًا، ولا ندّعي أنها تعمل.
+        }
+    }
+
+    func updateLiveActivity(for item: DownloadItem) {
+        guard let activity = liveActivities[item.id] else { return }
+        let now = Date()
+        if let last = lastActivityUpdate[item.id], now.timeIntervalSince(last) < 1.5 {
+            return
+        }
+        lastActivityUpdate[item.id] = now
+        let speed = speeds[item.id] ?? 0
+        let remaining = max(0, item.totalBytes - item.downloadedBytes)
+        let state = DownloadActivityAttributes.ContentState(
+            progress: item.progress,
+            downloadedText: "\(FormatHelper.bytes(item.downloadedBytes)) / \(FormatHelper.bytes(item.totalBytes))",
+            speedText: speed > 0 ? FormatHelper.speed(speed) : "",
+            etaText: speed > 0 ? FormatHelper.eta(remainingBytes: remaining, bytesPerSecond: speed) : "",
+            statusText: item.status.arabicName)
+        Task {
+            await activity.update(ActivityContent(state: state, staleDate: nil))
+        }
+    }
+
+    func endLiveActivity(for item: DownloadItem) {
+        guard let activity = liveActivities.removeValue(forKey: item.id) else { return }
+        lastActivityUpdate[item.id] = nil
+        let state = DownloadActivityAttributes.ContentState(
+            progress: item.status == .completed ? 1 : item.progress,
+            downloadedText: FormatHelper.bytes(item.totalBytes),
+            speedText: "", etaText: "", statusText: item.status.arabicName)
+        Task {
+            await activity.end(ActivityContent(state: state, staleDate: nil),
+                               dismissalPolicy: .after(Date().addingTimeInterval(20)))
+        }
+    }
+
     // MARK: - الحفظ في الصور
 
     func saveToPhotos(_ item: DownloadItem) {
@@ -333,7 +519,7 @@ final class AppStore: NSObject, ObservableObject {
             guard let self else { return }
             guard status == .authorized || status == .limited else {
                 DispatchQueue.main.async {
-                    self.toastMessage = self.tr("لم تمنح إذن الحفظ في الصور. فعّله من إعدادات iOS ← نزّلها Pro.",
+                    self.toastMessage = self.tr("لم تمنح إذن الحفظ في الصور. فعّله من إعدادات iOS ← أزهلني.",
                                                 "Photos permission denied. Enable it in iOS Settings.")
                 }
                 return
@@ -421,6 +607,9 @@ extension AppStore: URLSessionDownloadDelegate {
                     item.progress = min(1, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
                 }
             }
+            if let current = self.items.first(where: { $0.id == id }) {
+                self.updateLiveActivity(for: current)
+            }
         }
     }
 
@@ -473,6 +662,9 @@ extension AppStore: URLSessionDownloadDelegate {
             }
             self.tasks[id] = nil
             self.speeds[id] = nil
+            if let current = self.items.first(where: { $0.id == id }) {
+                self.endLiveActivity(for: current)
+            }
             self.persistItems()
             self.pumpQueue()
         }
@@ -503,6 +695,9 @@ extension AppStore: URLSessionDownloadDelegate {
             }
             self.tasks[id] = nil
             self.speeds[id] = nil
+            if let current = self.items.first(where: { $0.id == id }) {
+                self.endLiveActivity(for: current)
+            }
             self.persistItems()
             self.pumpQueue()
         }
