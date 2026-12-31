@@ -309,6 +309,16 @@ def youtube_cookies_file():
     return None
 
 
+def _proxy_for(url: str):
+    explicit = os.environ.get("PROXY_URL", "").strip()
+    if explicit:
+        return explicit
+    warp = os.environ.get("WARP_PROXY", "").strip()
+    if warp and (is_youtube(url) or host_is(url, "soundcloud.com")):
+        return warp
+    return None
+
+
 def ytdlp_options(extra: dict | None = None, url: str = "") -> dict:
     options = {
         "quiet": True,
@@ -317,9 +327,9 @@ def ytdlp_options(extra: dict | None = None, url: str = "") -> dict:
         "socket_timeout": 30,
         "retries": 5,
         "fragment_retries": 5,
-        # بروكسي اختياري من بيئة الخادم (قرار صاحب الخادم؛ غائب افتراضيًا)
-        **({"proxy": os.environ["PROXY_URL"].strip()}
-           if os.environ.get("PROXY_URL", "").strip() else {}),
+        # بروكسي: PROXY_URL من بيئة الخادم (قرار صاحبه) أولًا، وإلا
+        # نفق WARP المجاني ليوتيوب/ساوندكلاود (IP مركز البيانات محجوب)
+        **({"proxy": _proxy_for(url)} if _proxy_for(url) else {}),
         **({"cookiefile": youtube_cookies_file()}
            if is_youtube(url) and youtube_cookies_file() else {}),
         # لا نفرض UA آيفون على عملاء يوتيوب (tv/android_vr...) — عدم
@@ -1621,6 +1631,8 @@ def probe_media_file(path: str) -> bool:
 def download_cached_format(url: str, format_id: str, workdir: str) -> bool:
     """ينزّل صيغة (أو فيديو+صوت مدمجين) من روابط استخراج مخزّن حديثًا.
     يعيد False إن لا كاش/لا صيغة مطابقة، ويرمي عند فشل تنزيل فعلي."""
+    if _proxy_for(url):
+        return False  # روابط الصيغ مرتبطة بـIP الخروج؛ yt-dlp عبر البروكسي
     cached = _EXTRACT_CACHE.get(url)
     if not cached or time.time() - cached[0] >= _EXTRACT_CACHE_TTL:
         return False
@@ -1720,9 +1732,18 @@ def _selftest_youtube() -> dict:
                 fmt = min(progressive, key=lambda f: f.get("height") or 9999)
                 headers = dict(fmt.get("http_headers") or {})
                 headers["Range"] = "bytes=0-262143"
-                request = urllib.request.Request(fmt["url"], headers=headers)
-                with urllib.request.urlopen(request, timeout=30) as response:
-                    head = response.read(262144)
+                proxy = _proxy_for(_SELFTEST_YT_URL)
+                if proxy:
+                    session = cffi_session()
+                    response = session.get(
+                        fmt["url"], headers=headers, timeout=30,
+                        proxies={"http": proxy, "https": proxy})
+                    head = response.content
+                    session.close()
+                else:
+                    request = urllib.request.Request(fmt["url"], headers=headers)
+                    with urllib.request.urlopen(request, timeout=30) as response:
+                        head = response.read(262144)
                 download_ok = len(head) > 10000 and b"ftyp" in head[:64]
             attempts.append({"client": "+".join(clients), "ok": True,
                              "formats": len(formats),
@@ -1754,6 +1775,15 @@ def _run_selftest() -> None:
         except Exception as error:
             result["soundcloud"] = {"ok": False,
                                 "error": str(error).replace("\n", " ")[:120]}
+        try:
+            info = ytdlp_extract(
+                "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+                use_cache=False)
+            result["hls"] = {"ok": bool(info.get("formats")),
+                             "formats": len(info.get("formats") or [])}
+        except Exception as error:
+            result["hls"] = {"ok": False,
+                             "error": str(error).replace("\n", " ")[:120]}
         with _SELFTEST_LOCK:
             _SELFTEST.clear()
             _SELFTEST.update(result)
@@ -1779,6 +1809,7 @@ def health(selftest: int = 0):
         "pot_provider": pot_provider_up(),
         "youtube_cookies_configured": bool(youtube_cookies_file()),
         "proxy_configured": bool(os.environ.get("PROXY_URL", "").strip()),
+        "warp_proxy_active": bool(os.environ.get("WARP_PROXY", "").strip()),
         "selftest": dict(_SELFTEST),
     }
 
@@ -2120,10 +2151,38 @@ def stream(url: str, format_id: str, request: Request,
     if fmt is None:
         raise HTTPException(status_code=422, detail="لم تُوجد الصيغة المطلوبة للبث.")
     direct = fmt["url"]
-    headers = {"User-Agent": USER_AGENT}
+    headers = dict(fmt.get("http_headers") or {})
+    headers.setdefault("User-Agent", USER_AGENT)
     range_header = request.headers.get("range")
     if range_header:
         headers["Range"] = range_header
+    proxy = _proxy_for(url)
+    if proxy:
+        # رابط الصيغة مرتبط بـIP الخروج (WARP): البث عبر نفس البروكسي
+        session = cffi_session()
+        try:
+            response = session.get(
+                direct, headers=headers, timeout=30, stream=True,
+                proxies={"http": proxy, "https": proxy})
+        except Exception as error:
+            raise HTTPException(status_code=502,
+                                detail=f"تعذر فتح البث من المصدر: {error}")
+        out_headers = {k: v for k, v in response.headers.items()
+                       if k.lower() in ("content-type", "content-length",
+                                        "content-range", "accept-ranges")}
+        out_headers.setdefault("Accept-Ranges", "bytes")
+
+        def proxy_chunks():
+            try:
+                yield from response.iter_content(256 * 1024)
+            finally:
+                response.close()
+                session.close()
+
+        return StreamingResponse(
+            proxy_chunks(), status_code=response.status_code,
+            headers=out_headers,
+            media_type=out_headers.get("Content-Type", "video/mp4"))
     upstream = urllib.request.Request(direct, headers=headers)
     try:
         response = urllib.request.urlopen(upstream, timeout=30)
