@@ -31,7 +31,7 @@ import urllib.request
 from html.parser import HTMLParser
 
 import yt_dlp
-from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
@@ -277,16 +277,21 @@ def is_youtube(url: str) -> bool:
     return host in ("youtube.com", "youtu.be") or host.endswith(".youtube.com")
 
 
-def ytdlp_options(extra: dict | None = None) -> dict:
+def ytdlp_options(extra: dict | None = None, url: str = "") -> dict:
     options = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "socket_timeout": 30,
-        "http_headers": {"User-Agent": USER_AGENT},
+        # لا نفرض UA آيفون على عملاء يوتيوب (tv/android_vr...) — عدم
+        # التطابق يرفع احتمال فحص البوت؛ yt-dlp يضع UA العميل الصحيح
+        **({} if is_youtube(url) else {"http_headers": {"User-Agent": USER_AGENT}}),
         # يوتيوب الحديث يحتاج محرك JS (deno) لحل تحديات المشغّل؛
         # بدونه تختفي أغلب الصيغ أو يفشل الاستخراج كليًا
         "js_runtimes": {"deno": {}},
+        # للاختبار المحلي فقط خلف بروكسي بشهادة ذاتية؛ لا يُفعّل على Render
+        **({"nocheckcertificate": True}
+           if os.environ.get("YTDLP_NOCHECKCERT") == "1" else {}),
     }
     if extra:
         options.update(extra)
@@ -295,7 +300,8 @@ def ytdlp_options(extra: dict | None = None) -> dict:
 
 # عملاء مشغّل بديلة عند حجب IP الخادم (bot check) في العميل الافتراضي
 YOUTUBE_CLIENT_FALLBACKS = (
-    ["android_vr"], ["tv"], ["ios"], ["web_safari"], ["mweb"],
+    ["tv_downgraded"], ["web_embedded"], ["android_vr"], ["tv"],
+    ["mweb"], ["ios"], ["web_safari"], ["android"],
 )
 
 
@@ -309,7 +315,7 @@ def ytdlp_extract(url: str) -> dict:
         if clients:
             extra["extractor_args"] = {"youtube": {"player_client": clients}}
         try:
-            with yt_dlp.YoutubeDL(ytdlp_options(extra)) as ydl:
+            with yt_dlp.YoutubeDL(ytdlp_options(extra, url)) as ydl:
                 info = ydl.extract_info(url, download=False)
             if info and (info.get("formats") or info.get("url")
                          or info.get("_type") == "playlist"):
@@ -909,6 +915,14 @@ def probe_media_file(path: str) -> bool:
 
 # ---------------------------------------------------------------- routes
 
+def pot_provider_up() -> bool:
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:4416/ping", timeout=2) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
 @app.get("/health")
 def health():
     return {
@@ -917,6 +931,7 @@ def health():
         "yt_dlp_version": yt_dlp.version.__version__,
         "auth_configured": bool(API_KEY),
         "deno_available": bool(shutil.which("deno")),
+        "pot_provider": pot_provider_up(),
     }
 
 
@@ -976,8 +991,11 @@ def extract(payload: ExtractRequest, request: Request,
     # بالسبب بدل تقديم ملف وهمي لا يفتح
     if is_youtube(url):
         lowered_yt = ytdlp_error.lower()
-        if any(word in lowered_yt for word in ("private", "login", "sign in")):
-            detail = "هذا الفيديو خاص أو يتطلب تسجيل دخول، فلا يمكن استخراجه."
+        if "not a bot" in lowered_yt or "confirm you" in lowered_yt:
+            detail = ("يوتيوب حجب طلب الخادم مؤقتًا بفحص البوت (الفيديو ليس خاصًا). "
+                      "أعد المحاولة بعد قليل؛ وإن تكرر فالحل كوكيز حساب يوتيوب على الخادم أو بروكسي سكني.")
+        elif "private video" in lowered_yt or "this video is private" in lowered_yt:
+            detail = "هذا الفيديو خاص فعلًا، فلا يمكن استخراجه."
         elif "age" in lowered_yt:
             detail = "هذا الفيديو مقيّد بالعمر ويتطلب تسجيل دخول، فلا يمكن استخراجه."
         else:
@@ -1027,7 +1045,7 @@ def fetch(url: str, format_id: str, background: BackgroundTasks,
         if clients:
             extra["extractor_args"] = {"youtube": {"player_client": clients}}
         try:
-            with yt_dlp.YoutubeDL(ytdlp_options(extra)) as ydl:
+            with yt_dlp.YoutubeDL(ytdlp_options(extra, url)) as ydl:
                 ydl.download([url])
             downloaded = True
             break
@@ -1068,3 +1086,93 @@ def fetch(url: str, format_id: str, background: BackgroundTasks,
     background.add_task(shutil.rmtree, workdir, ignore_errors=True)
     return FileResponse(biggest, filename=os.path.basename(biggest),
                         media_type=media_type)
+
+
+# ------------------------------------------------- تحويل الصيغ عبر الخادم
+
+CONVERT_TARGETS = {
+    # فيديو
+    "mp4": ["-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", "-movflags", "+faststart"],
+    "mov": ["-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac"],
+    "m4v": ["-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac"],
+    "mkv": ["-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac"],
+    "webm": ["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "32", "-c:a", "libopus"],
+    "avi": ["-c:v", "mpeg4", "-q:v", "5", "-c:a", "libmp3lame"],
+    "gif": ["-vf", "fps=12,scale=480:-1:flags=lanczos", "-loop", "0"],
+    "3gp": ["-c:v", "h263", "-c:a", "aac", "-ar", "8000", "-ac", "1"],
+    "ts": ["-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac"],
+    # صوت
+    "mp3": ["-vn", "-c:a", "libmp3lame", "-q:a", "2"],
+    "m4a": ["-vn", "-c:a", "aac", "-b:a", "192k"],
+    "aac": ["-vn", "-c:a", "aac", "-b:a", "192k"],
+    "wav": ["-vn", "-c:a", "pcm_s16le"],
+    "flac": ["-vn", "-c:a", "flac"],
+    "ogg": ["-vn", "-c:a", "libvorbis", "-q:a", "5"],
+    "opus": ["-vn", "-c:a", "libopus", "-b:a", "128k"],
+    "wma": ["-vn", "-c:a", "wmav2", "-b:a", "128k"],
+    "aiff": ["-vn", "-c:a", "pcm_s16be"],
+    # صور
+    "jpg": ["-frames:v", "1", "-q:v", "2"],
+    "png": ["-frames:v", "1"],
+    "webp": ["-frames:v", "1", "-q:v", "85"],
+    "bmp": ["-frames:v", "1"],
+    "tiff": ["-frames:v", "1"],
+    "heic": ["-frames:v", "1", "-c:v", "libx265", "-tag:v", "hvc1"],
+}
+CONVERT_MEDIA_TYPES = {
+    "mp4": "video/mp4", "mov": "video/quicktime", "m4v": "video/mp4",
+    "mkv": "video/x-matroska", "webm": "video/webm", "avi": "video/x-msvideo",
+    "gif": "image/gif", "3gp": "video/3gpp", "ts": "video/mp2t",
+    "mp3": "audio/mpeg", "m4a": "audio/mp4", "aac": "audio/aac",
+    "wav": "audio/wav", "flac": "audio/flac", "ogg": "audio/ogg",
+    "opus": "audio/opus", "wma": "audio/x-ms-wma", "aiff": "audio/aiff",
+    "jpg": "image/jpeg", "png": "image/png", "webp": "image/webp",
+    "bmp": "image/bmp", "tiff": "image/tiff", "heic": "image/heic",
+}
+MAX_CONVERT_BYTES = 200 * 1024 * 1024
+
+
+@app.post("/convert")
+async def convert(background: BackgroundTasks,
+                  file: UploadFile = File(...),
+                  target: str = Form(...),
+                  height: int = Form(0),
+                  x_api_key: str | None = Header(default=None)):
+    """تحويل صيغة ملف مرفوع عبر ffmpeg الخادم (الصيغ التي لا يحوّلها
+    الجهاز محليًا مثل MP3/MKV/WebM). height اختياري لتصغير الدقة."""
+    require_auth(x_api_key)
+    target = (target or "").strip().lower().lstrip(".")
+    if target not in CONVERT_TARGETS:
+        raise HTTPException(status_code=400,
+                            detail=f"صيغة هدف غير مدعومة على الخادم: {target}")
+    workdir = tempfile.mkdtemp(prefix="nazzelha-convert-")
+    src_ext = path_extension(file.filename or "") or "bin"
+    src = os.path.join(workdir, f"input.{src_ext}")
+    size = 0
+    with open(src, "wb") as out:
+        while chunk := await file.read(1024 * 1024):
+            size += len(chunk)
+            if size > MAX_CONVERT_BYTES:
+                shutil.rmtree(workdir, ignore_errors=True)
+                raise HTTPException(status_code=413,
+                                    detail="الملف أكبر من حد التحويل على الخادم (200MB).")
+            out.write(chunk)
+    base = os.path.splitext(os.path.basename(file.filename or "converted"))[0] or "converted"
+    dst = os.path.join(workdir, f"{base}.{target}")
+    args = ["ffmpeg", "-y", "-i", src]
+    if height and target in ("mp4", "mov", "m4v", "mkv", "webm", "avi", "ts"):
+        args += ["-vf", f"scale=-2:{int(height)}"]
+    args += CONVERT_TARGETS[target] + [dst]
+    try:
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=900)
+    except subprocess.TimeoutExpired:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise HTTPException(status_code=422, detail="انتهت مهلة التحويل على الخادم.")
+    if proc.returncode != 0 or not os.path.exists(dst) or os.path.getsize(dst) == 0:
+        tail = (proc.stderr or "")[-300:]
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise HTTPException(status_code=422,
+                            detail=f"تعذر تحويل الملف إلى {target.upper()}. ({tail})")
+    background.add_task(shutil.rmtree, workdir, ignore_errors=True)
+    return FileResponse(dst, filename=f"{base}.{target}",
+                        media_type=CONVERT_MEDIA_TYPES[target])

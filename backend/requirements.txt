@@ -3,3 +3,7 @@ uvicorn[standard]>=0.29
 # default = سكربتات حل تحديات يوتيوب (yt-dlp-ejs)، deno = محرك JS
 # الذي يشغّلها (يوتيوب الحديث لا يعمل بدونه)، curl-cffi لمحاكاة المتصفح
 yt-dlp[default,deno,curl-cffi]>=2025.11.12
+# إضافة مزوّد PO token ليوتيوب (تتصل بخادم bgutil المحلي على 4416)
+bgutil-ytdlp-pot-provider==2.0.2
+# رفع ملفات لصفحة تحويل الصيغ
+python-multipart>=0.0.9
