@@ -1,3 +1,4 @@
+import Combine
 import ActivityKit
 import Foundation
 import UIKit
@@ -436,7 +437,7 @@ final class AppStore: NSObject, ObservableObject {
             "zcontainer://livecontainer-launch?bundle-name=ui",
             "livecontainer://livecontainer-launch?bundle-name=ui",
             "livecontainer2://livecontainer-launch?bundle-name=ui",
-            "livecontainer3://livecontainer-launch?bundle-name=ui",
+            "livecontainer3://livecontainer-launch?bundle-name=ui"
         ]
         for candidate in candidates {
             if let url = URL(string: candidate),

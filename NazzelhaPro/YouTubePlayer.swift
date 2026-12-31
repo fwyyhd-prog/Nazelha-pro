@@ -87,7 +87,7 @@ final class BackgroundPlayer: ObservableObject {
             MPMediaItemPropertyTitle: title.isEmpty ? "أزهلني" : title,
             MPMediaItemPropertyArtist: "أزهلني — يوتيوب بدون إعلانات",
             MPNowPlayingInfoPropertyPlaybackRate: player.rate,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: item.currentTime().seconds,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: item.currentTime().seconds
         ]
         let duration = item.duration.seconds
         if duration.isFinite && duration > 0 {
@@ -355,7 +355,7 @@ struct YouTubePlayView: View {
         components.path = "/stream"
         components.queryItems = [
             URLQueryItem(name: "url", value: urlText.trimmingCharacters(in: .whitespacesAndNewlines)),
-            URLQueryItem(name: "format_id", value: format.id),
+            URLQueryItem(name: "format_id", value: format.id)
         ]
         guard let url = components.url else { return }
         bgPlayer.play(url: url, title: result.title, apiKey: store.settings.apiKey)

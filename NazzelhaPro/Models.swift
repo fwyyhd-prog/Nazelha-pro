@@ -459,6 +459,7 @@ struct PlatformTile: Identifiable {
     let name: String
     let symbol: String
     let colors: [Color]
+    var domains: [String] = []
     var id: String { name }
 }
 
@@ -476,15 +477,15 @@ extension PlatformDetector {
         PlatformTile(name: "Snapchat", symbol: "ghost.fill",
                      colors: [Color(red: 0.98, green: 0.85, blue: 0.10), Color(red: 0.95, green: 0.65, blue: 0.05)]),
         PlatformTile(name: "Facebook", symbol: "person.2.fill",
-                     colors: [Color(red: 0.15, green: 0.45, blue: 0.95), Color(red: 0.05, green: 0.25, blue: 0.70)]),,
+                     colors: [Color(red: 0.15, green: 0.45, blue: 0.95), Color(red: 0.05, green: 0.25, blue: 0.70)]),
         PlatformTile(name: "Pinterest", symbol: "pin.fill",
                      colors: [Color(red: 0.90, green: 0.10, blue: 0.20), Color(red: 0.60, green: 0.05, blue: 0.15)]),
         PlatformTile(name: "Twitch", symbol: "gamecontroller.fill",
-                     colors: [Color(red: 0.60, green: 0.35, blue: 0.98), Color(red: 0.35, green: 0.15, blue: 0.75)]),,
+                     colors: [Color(red: 0.60, green: 0.35, blue: 0.98), Color(red: 0.35, green: 0.15, blue: 0.75)]),
         PlatformTile(name: "SoundCloud", symbol: "cloud.fill",
-                     colors: [Color(red: 0.98, green: 0.55, blue: 0.10), Color(red: 0.90, green: 0.35, blue: 0.05)]),,
+                     colors: [Color(red: 0.98, green: 0.55, blue: 0.10), Color(red: 0.90, green: 0.35, blue: 0.05)]),
         PlatformTile(name: "LinkedIn", symbol: "briefcase.fill",
-                     colors: [Color(red: 0.05, green: 0.45, blue: 0.75), Color(red: 0.02, green: 0.30, blue: 0.55)]),,,,
+                     colors: [Color(red: 0.05, green: 0.45, blue: 0.75), Color(red: 0.02, green: 0.30, blue: 0.55)]),
         PlatformTile(name: "Threads", symbol: "at.circle.fill",
                      colors: [Color(red: 0.08, green: 0.08, blue: 0.10), Color(red: 0.35, green: 0.35, blue: 0.42)],
                      domains: ["threads.net", "threads.com"]),
@@ -508,6 +509,6 @@ extension PlatformDetector {
         PlatformTile(name: "بث HLS/DASH", symbol: "antenna.radiowaves.left.and.right",
                      colors: [Color(red: 0.55, green: 0.30, blue: 0.98), Color(red: 0.35, green: 0.15, blue: 0.75)]),
         PlatformTile(name: "أي رابط ويب", symbol: "globe",
-                     colors: [Color(red: 0.25, green: 0.60, blue: 1.0), Color(red: 0.10, green: 0.35, blue: 0.85)]),
+                     colors: [Color(red: 0.25, green: 0.60, blue: 1.0), Color(red: 0.10, green: 0.35, blue: 0.85)])
     ]
 }

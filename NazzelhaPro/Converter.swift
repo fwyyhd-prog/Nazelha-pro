@@ -27,7 +27,7 @@ enum ConvertEngine {
         .init(ext: "avi", label: "AVI", kind: .video, local: false),
         .init(ext: "gif", label: "GIF متحرك", kind: .video, local: false),
         .init(ext: "3gp", label: "3GP", kind: .video, local: false),
-        .init(ext: "ts", label: "TS", kind: .video, local: false),
+        .init(ext: "ts", label: "TS", kind: .video, local: false)
     ]
     static let audioTargets: [Target] = [
         .init(ext: "m4a", label: "M4A", kind: .audio, local: true),
@@ -38,7 +38,7 @@ enum ConvertEngine {
         .init(ext: "ogg", label: "OGG", kind: .audio, local: false),
         .init(ext: "opus", label: "Opus", kind: .audio, local: false),
         .init(ext: "wma", label: "WMA", kind: .audio, local: false),
-        .init(ext: "aiff", label: "AIFF", kind: .audio, local: false),
+        .init(ext: "aiff", label: "AIFF", kind: .audio, local: false)
     ]
     static let imageTargets: [Target] = [
         .init(ext: "jpg", label: "JPG", kind: .image, local: true),
@@ -47,7 +47,7 @@ enum ConvertEngine {
         .init(ext: "webp", label: "WebP", kind: .image, local: false),
         .init(ext: "bmp", label: "BMP", kind: .image, local: false),
         .init(ext: "tiff", label: "TIFF", kind: .image, local: false),
-        .init(ext: "pdf", label: "PDF", kind: .file, local: true),
+        .init(ext: "pdf", label: "PDF", kind: .file, local: true)
     ]
 
     static func targets(for kind: MediaKind) -> [Target] {
