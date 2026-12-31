@@ -717,7 +717,8 @@ def normalize_snapchat_url(url: str) -> str:
         try:
             from curl_cffi import requests as cffi_requests
             final = cffi_requests.get(
-                url, impersonate="chrome", timeout=30).url
+                url, impersonate="chrome", timeout=30,
+                verify=os.environ.get("YTDLP_NOCHECKCERT") != "1").url
             if final and final != url:
                 return normalize_snapchat_url(final)
         except Exception:
@@ -770,7 +771,9 @@ def snapchat_fetch(url: str):
     (curl_cffi) تمرّر الصفحة كما يراها المتصفح الحقيقي."""
     try:
         from curl_cffi import requests as cffi_requests
-        response = cffi_requests.get(url, impersonate="chrome", timeout=30)
+        response = cffi_requests.get(
+            url, impersonate="chrome", timeout=30,
+            verify=os.environ.get("YTDLP_NOCHECKCERT") != "1")
         if response.status_code == 200:
             return response.text
     except Exception:
@@ -815,6 +818,46 @@ def snapchat_scrape(url: str):
                     "watermark": False,
                 }],
             }
+    # الصفحة الحديثة RSC (لا __NEXT_DATA__ ولا og:video): كائن video
+    # فيه rawSnapId وposterUrl وvideoUrl بهروب \" و\u0026
+    unescaped = html.replace('\\"', '"').replace("\\u0026", "&") \
+        .replace("&amp;", "&")
+    snap_id = urllib.parse.urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]
+    candidates = re.findall(
+        r'"rawSnapId":"([^"]+)".{0,2500}?"videoUrl":"([^"]+)"',
+        unescaped, re.S)
+    if candidates:
+        chosen_url = next(
+            (u for raw_id, u in candidates if raw_id == snap_id),
+            candidates[0][1])
+        poster = re.search(
+            r'"rawSnapId":"%s".{0,2500}?"posterUrl":"([^"]+)"'
+            % re.escape(snap_id), unescaped, re.S)
+        creator = re.search(
+            r'"rawSnapId":"%s".{0,600}?"creatorName":"([^"]+)"'
+            % re.escape(snap_id), unescaped, re.S)
+        og_title = parser.meta.get("og:title") if parser else None
+        title = og_title or (
+            f"{creator.group(1)} on Snapchat" if creator else "Snapchat")
+        return {
+            "title": title.strip()[:200],
+            "platform": "Snapchat",
+            "thumbnail": (poster.group(1) if poster else
+                          (parser.meta.get("og:image") if parser else None)),
+            "duration": None,
+            "webpage_url": url,
+            "note": None,
+            "formats": [{
+                "id": "snapchat-rsc",
+                "label": "فيديو سناب شات MP4",
+                "kind": "video",
+                "url": chosen_url,
+                "ext": "mp4",
+                "filesize": None, "width": None, "height": None, "abr": None,
+                "has_audio": True,
+                "watermark": False,
+            }],
+        }
     match = re.search(
         r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
     if not match:
@@ -864,6 +907,566 @@ def snapchat_scrape(url: str):
         "note": None,
         "formats": formats,
     }
+
+
+
+# ------------------------------------------------- منصات بديلة عن yt-dlp
+# yt-dlp يفشل حاليًا في: Threads (لا مستخرج أصلًا)، Tumblr (تحدي
+# متصفح 403 على www)، Vimeo (العميل الويب يتطلب تسجيل دخول)، Reddit
+# (403/429 على JSON)، Dailymotion (403 على m3u8)، Bilibili (412).
+# البدائل هنا تستخدم واجهات/صفحات عامة بمحاكاة متصفح (curl_cffi):
+#   Threads: JSON المضمّن في الصفحة (video_versions)
+#   Tumblr: واجهة المدونة القديمة api/read/json
+#   Reddit: صفحة embed -> v.redd.it HLS
+#   Bilibili: buvid3/buvid4 من finger/spi ثم view/playurl API
+#   Vimeo: player config (progressive أو HLS غير DRM فقط)
+#   Dailymotion: player metadata ثم فحص m3u8 فعليًا قبل العرض
+# المحمي بـ DRM أو المحجوب من IP الخادم يُرفض صراحة (PlatformError)
+# بدل تقديم صيغة وهمية لا تُحمَّل.
+
+class PlatformError(Exception):
+    """فشل نهائي مفهوم السبب (DRM/حجب IP/تسجيل دخول) -> 422 صريح."""
+
+
+def _nocheckcert() -> bool:
+    return os.environ.get("YTDLP_NOCHECKCERT") == "1"
+
+
+def cffi_session():
+    from curl_cffi import requests as cffi_requests
+    return cffi_requests.Session(impersonate="chrome",
+                                 verify=not _nocheckcert())
+
+
+def cffi_get(url: str, headers: dict | None = None, session=None,
+             timeout: int = 30):
+    try:
+        if session is not None:
+            return session.get(url, headers=headers or {}, timeout=timeout)
+        from curl_cffi import requests as cffi_requests
+        return cffi_requests.get(url, impersonate="chrome",
+                                 verify=not _nocheckcert(),
+                                 headers=headers or {}, timeout=timeout)
+    except Exception:
+        return None
+
+
+def host_is(url: str, *names: str) -> bool:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return any(host == name or host.endswith("." + name) for name in names)
+
+
+def make_format(fmt_id, label, kind, url, ext, filesize=None, width=None,
+                height=None, abr=None, has_audio=True, watermark=False):
+    return {
+        "id": fmt_id, "label": label, "kind": kind, "url": url, "ext": ext,
+        "filesize": filesize, "width": width, "height": height, "abr": abr,
+        "has_audio": has_audio, "watermark": watermark,
+    }
+
+
+def make_result(title, platform, thumbnail, duration, url, formats, note=None):
+    return {
+        "title": (title or platform).strip()[:200],
+        "platform": platform,
+        "thumbnail": thumbnail,
+        "duration": duration,
+        "webpage_url": url,
+        "note": note,
+        "formats": formats,
+    }
+
+
+def hls_heights(master_text: str) -> list:
+    heights = set()
+    for match in re.finditer(r"RESOLUTION=(\d+)x(\d+)", master_text or ""):
+        heights.add(int(match.group(2)))
+    return sorted(heights, reverse=True)
+
+
+def hls_formats(request, page_url, prefix, heights):
+    if not heights:
+        heights = [720]
+    return [
+        make_format(f"{prefix}-{height}", f"{height}p MP4 مع الصوت (بث عبر الخادم)",
+                    "video", fetch_url(request, page_url, f"{prefix}-{height}"),
+                    "mp4", height=height)
+        for height in heights[:6]
+    ]
+
+
+# ---- Threads: video_versions/image_versions2 في JSON الصفحة
+
+def threads_extract(url: str, request: Request):
+    response = cffi_get(url)
+    if response is None or response.status_code != 200:
+        return None
+    final_url = str(response.url)
+    code_match = re.search(r"/post/([\w-]+)", final_url) or \
+        re.search(r"/post/([\w-]+)", url)
+    post_code = code_match.group(1) if code_match else None
+    html = response.text.replace("\\/", "/")
+    parser = PageMediaParser()
+    try:
+        parser.feed(html)
+    except Exception:
+        parser = None
+    og_title = parser.meta.get("og:title") if parser else None
+    og_image = parser.meta.get("og:image") if parser else None
+    if og_image:
+        og_image = og_image.replace("&amp;", "&")
+
+    def paired_media(field: str):
+        """كل عنصر وسائط يسبق "code" الخاص بمنشوره في نفس الكائن."""
+        found = []
+        pattern = re.compile(
+            r'"%s":(\[.*?\]),"giphy_media_info"' % field, re.S)
+        for match in pattern.finditer(html):
+            code_after = re.search(r'"code":"([\w-]+)"',
+                                   html[match.end():match.end() + 300])
+            try:
+                items = json.loads(match.group(1))
+            except Exception:
+                continue
+            if items:
+                found.append((code_after.group(1) if code_after else None,
+                              items))
+        return found
+
+    def pick(pairs):
+        for code, items in pairs:
+            if post_code and code == post_code:
+                return items
+        return pairs[0][1] if len(pairs) == 1 else None
+
+    videos = pick(paired_media("video_versions"))
+    if videos:
+        by_height = {}
+        for item in videos:
+            if item.get("url"):
+                by_height.setdefault(item.get("height") or 0, item)
+        formats = [
+            make_format(f"threads-{height or index}",
+                        f"{height}p MP4" if height else "فيديو MP4",
+                        "video", item["url"], "mp4",
+                        width=item.get("width"), height=height or None)
+            for index, (height, item) in enumerate(
+                sorted(by_height.items(), reverse=True))
+        ]
+        if formats:
+            return make_result(og_title or "Threads", "Threads", og_image,
+                               None, url, formats)
+    # منشور صورة: image_versions2 candidates
+    image_pairs = []
+    for match in re.finditer(r'"image_versions2":\{"candidates":(\[.*?\])\}',
+                             html, re.S):
+        tail = html[match.end():match.end() + 4000]
+        code_after = re.search(r'"code":"([\w-]+)"', tail)
+        try:
+            items = json.loads(match.group(1))
+        except Exception:
+            continue
+        if items:
+            image_pairs.append(
+                (code_after.group(1) if code_after else None, items))
+    images = pick(image_pairs)
+    if images:
+        best = max(images, key=lambda i: (i.get("width") or 0))
+        if best.get("url"):
+            return make_result(
+                og_title or "Threads", "Threads", og_image, None, url,
+                [make_format("threads-image", "صورة JPG", "image",
+                             best["url"], "jpg", width=best.get("width"),
+                             height=best.get("height"))])
+    return None
+
+
+# ---- Tumblr: واجهة api/read/json القديمة على نطاق المدونة
+
+def tumblr_extract(url: str, request: Request):
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    blog = post_id = None
+    match = re.search(r"/(\d{6,})(?:/|$)", parsed.path)
+    if match:
+        post_id = match.group(1)
+    if host.endswith(".tumblr.com") and host not in (
+            "www.tumblr.com", "embed.tumblr.com"):
+        blog = host[:-len(".tumblr.com")]
+    else:
+        parts = [p for p in parsed.path.split("/") if p]
+        if parts and parts[0] not in ("post", "embed", "tagged", "search"):
+            blog = parts[0]
+    if not blog or not post_id:
+        return None
+    response = cffi_get(
+        f"https://{blog}.tumblr.com/api/read/json?id={post_id}")
+    if response is None or response.status_code != 200:
+        return None
+    text = response.text.strip()
+    if text.startswith("var tumblr_api_read ="):
+        text = text[len("var tumblr_api_read ="):].strip().rstrip(";")
+    try:
+        data = json.loads(text)
+        post = (data.get("posts") or [None])[0]
+    except Exception:
+        return None
+    if not post:
+        return None
+    title = (post.get("regular-title") or post.get("photo-caption")
+             or post.get("video-caption") or post.get("slug") or "Tumblr")
+    title = re.sub(r"<[^>]+>", " ", str(title)).strip() or "Tumblr"
+    blob = json.dumps(post).replace("\\/", "/")
+    formats, thumbnail, duration = [], None, None
+    hd = re.search(r'hdUrl\\?"\s*:\s*\\?"(https:[^"\\]+\.mp4)', blob)
+    poster = re.search(r"poster='(https:[^']+)'", blob)
+    if poster:
+        thumbnail = poster.group(1)
+    dur = re.search(r'duration\\?"\s*:\s*(\d+(?:\.\d+)?)', blob)
+    if dur:
+        duration = float(dur.group(1))
+    if hd:
+        height_match = re.search(r"_(\d{3,4})\.mp4", hd.group(1))
+        height = int(height_match.group(1)) if height_match else None
+        formats.append(make_format(
+            "tumblr-hd", f"{height}p MP4" if height else "فيديو MP4",
+            "video", hd.group(1), "mp4", height=height))
+    else:
+        for index, mp4 in enumerate(dict.fromkeys(
+                re.findall(r"https://[\w.-]*media\.tumblr\.com/[^\s\"'\\]+\.mp4",
+                           blob))):
+            formats.append(make_format(f"tumblr-{index}", "فيديو MP4",
+                                       "video", mp4, "mp4"))
+    if not formats and post.get("photo-url-1280"):
+        thumbnail = thumbnail or post["photo-url-1280"]
+        formats.append(make_format("tumblr-photo", "صورة JPG", "image",
+                                   post["photo-url-1280"], "jpg"))
+    if not formats:
+        audio = re.search(r"https://[^\s\"'\\]+\.mp3", blob)
+        if audio:
+            formats.append(make_format("tumblr-audio", "صوت MP3", "audio",
+                                       audio.group(0), "mp3"))
+    if not formats:
+        return None
+    return make_result(title, "Tumblr", thumbnail, duration, url, formats)
+
+
+# ---- Reddit: صفحة embed تكشف v.redd.it ثم HLS
+
+def reddit_video_id(url: str):
+    """(video_id, title, thumbnail) من رابط v.redd.it أو embed المنشور."""
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host == "v.redd.it":
+        video_id = parsed.path.strip("/").split("/")[0]
+        return (video_id or None), None, None
+    match = re.search(r"/comments/([a-z0-9]+)", parsed.path)
+    if not match:
+        match = re.fullmatch(r"/([a-z0-9]+)/?", parsed.path) \
+            if host in ("redd.it", "www.redd.it") else None
+    if not match:
+        return None, None, None
+    embed_url = ("https://www.redditmedia.com"
+                 + parsed.path.rstrip("/") + "/?embed=true") \
+        if "/comments/" in parsed.path else \
+        f"https://www.redditmedia.com/comments/{match.group(1)}/?embed=true"
+    response = cffi_get(embed_url)
+    if response is None or response.status_code != 200:
+        return None, None, None
+    html = response.text
+    video = re.search(r"v\.redd\.it/([A-Za-z0-9]+)", html)
+    title_match = re.search(r"<h1[^>]*>([^<]+)</h1>", html)
+    thumb_match = re.search(
+        r"https:(?:\\/\\/|//)(?:preview|external-preview)\.redd\.it/[^\s\"']+",
+        html)
+    return (video.group(1) if video else None,
+            title_match.group(1).strip() if title_match else None,
+            thumb_match.group(0).replace("\\/", "/").replace("&amp;", "&") if thumb_match else None)
+
+
+def reddit_extract(url: str, request: Request):
+    video_id, title, thumbnail = reddit_video_id(url)
+    if not video_id:
+        return None
+    hls_url = f"https://v.redd.it/{video_id}/HLSPlaylist.m3u8"
+    response = cffi_get(hls_url)
+    if response is None or response.status_code != 200:
+        return None
+    heights = hls_heights(response.text)
+    return make_result(title or "Reddit", "Reddit", thumbnail, None, url,
+                       hls_formats(request, url, "reddit", heights))
+
+
+# ---- Bilibili: buvid cookies ثم view/playurl
+
+BILI_HEIGHTS = {16: 360, 32: 480, 64: 720, 74: 720, 80: 1080, 112: 1080,
+                116: 1080, 120: 2160, 127: 4320}
+
+
+def bilibili_session(url: str):
+    session = cffi_session()
+    response = cffi_get(
+        "https://api.bilibili.com/x/frontend/finger/spi", session=session)
+    if response is not None and response.status_code == 200:
+        try:
+            data = response.json().get("data") or {}
+            if data.get("b_3"):
+                session.cookies.set("buvid3", data["b_3"],
+                                    domain=".bilibili.com")
+            if data.get("b_4"):
+                session.cookies.set("buvid4", data["b_4"],
+                                    domain=".bilibili.com")
+        except Exception:
+            pass
+    return session
+
+
+def bilibili_playurl(url: str, quality: int):
+    """(view, playurl_data) أو (None, None). fnval=1 = MP4 مدمج (durl)."""
+    bvid_match = re.search(r"(BV[0-9A-Za-z]+)", url)
+    avid_match = re.search(r"/av(\d+)", url)
+    if not bvid_match and not avid_match:
+        return None, None
+    session = bilibili_session(url)
+    headers = {"Referer": "https://www.bilibili.com/"}
+    id_param = f"bvid={bvid_match.group(1)}" if bvid_match \
+        else f"aid={avid_match.group(1)}"
+    view_resp = cffi_get(
+        f"https://api.bilibili.com/x/web-interface/view?{id_param}",
+        headers=headers, session=session)
+    if view_resp is None or view_resp.status_code != 200:
+        return None, None
+    try:
+        view = view_resp.json().get("data") or {}
+    except Exception:
+        return None, None
+    if not view.get("cid"):
+        return None, None
+    play_resp = cffi_get(
+        "https://api.bilibili.com/x/player/playurl?"
+        f"{id_param}&cid={view['cid']}&qn={quality}&fnval=1&fourk=1",
+        headers={"Referer": url}, session=session)
+    if play_resp is None or play_resp.status_code != 200:
+        return view, None
+    try:
+        return view, play_resp.json().get("data") or {}
+    except Exception:
+        return view, None
+
+
+def bilibili_extract(url: str, request: Request):
+    view, play = bilibili_playurl(url, 80)
+    if not view or not play or not play.get("durl"):
+        return None
+    formats = []
+    for quality in play.get("accept_quality") or [play.get("quality")]:
+        if not quality:
+            continue
+        if quality == play.get("quality"):
+            data = play
+        else:
+            _view, data = bilibili_playurl(url, quality)
+        if not data or not data.get("durl"):
+            continue
+        height = BILI_HEIGHTS.get(quality)
+        formats.append(make_format(
+            f"bili-{quality}",
+            f"{height}p MP4 مع الصوت (عبر الخادم)" if height
+            else "فيديو MP4 مع الصوت (عبر الخادم)",
+            "video", fetch_url(request, url, f"bili-{quality}"), "mp4",
+            filesize=data["durl"][0].get("size"), height=height))
+    if not formats:
+        return None
+    thumbnail = view.get("pic")
+    if thumbnail and thumbnail.startswith("http://"):
+        thumbnail = "https://" + thumbnail[len("http://"):]
+    return make_result(view.get("title") or "Bilibili", "Bilibili",
+                       thumbnail, view.get("duration"), url, formats)
+
+
+# ---- Vimeo: player config
+
+def vimeo_config(url: str):
+    parsed = urllib.parse.urlparse(url)
+    match = re.search(r"/video/(\d+)", parsed.path) or \
+        re.search(r"^/(\d+)(?:/([\w-]+))?", parsed.path)
+    if not match:
+        return None, None
+    video_id = match.group(1)
+    privacy_hash = urllib.parse.parse_qs(parsed.query).get("h", [None])[0]
+    if not privacy_hash and match.lastindex and match.lastindex >= 2:
+        privacy_hash = match.group(2)
+    config_url = f"https://player.vimeo.com/video/{video_id}/config"
+    if privacy_hash:
+        config_url += f"?h={privacy_hash}"
+    response = cffi_get(config_url,
+                        headers={"Referer": f"https://vimeo.com/{video_id}"})
+    if response is None or response.status_code != 200:
+        return video_id, None
+    try:
+        return video_id, response.json()
+    except Exception:
+        return video_id, None
+
+
+def vimeo_hls_url(config: dict):
+    files = ((config.get("request") or {}).get("files") or {})
+    cdns = ((files.get("hls") or {}).get("cdns") or {})
+    for cdn in cdns.values():
+        if isinstance(cdn, dict) and cdn.get("url"):
+            return cdn["url"]
+    return None
+
+
+def vimeo_extract(url: str, request: Request):
+    video_id, config = vimeo_config(url)
+    if not video_id:
+        return None
+    if not config:
+        raise PlatformError(
+            "Vimeo يمنع استخراج هذا الفيديو بدون تسجيل دخول "
+            "(إعدادات الخصوصية/التضمين للمالك، وعميل الويب في yt-dlp "
+            "يتطلب حسابًا). جرّب رابطًا عامًا قابلًا للتضمين.")
+    video = config.get("video") or {}
+    files = ((config.get("request") or {}).get("files") or {})
+    thumbnail = None
+    thumbs = video.get("thumbs") or {}
+    if isinstance(thumbs, dict) and thumbs:
+        thumbnail = thumbs.get("1280") or next(iter(thumbs.values()), None)
+    progressive = files.get("progressive") or []
+    if progressive:
+        formats = []
+        for item in sorted(progressive,
+                           key=lambda i: -(i.get("height") or 0)):
+            if item.get("url"):
+                height = item.get("height")
+                formats.append(make_format(
+                    f"vimeo-{height or len(formats)}",
+                    f"{height}p MP4" if height else "فيديو MP4",
+                    "video", item["url"], "mp4", width=item.get("width"),
+                    height=height))
+        if formats:
+            return make_result(video.get("title") or "Vimeo", "Vimeo",
+                               thumbnail, video.get("duration"), url, formats)
+    hls_url = vimeo_hls_url(config)
+    if hls_url and "/drm/" in hls_url:
+        raise PlatformError(
+            "هذا الفيديو على Vimeo محمي بـ DRM (SAMPLE-AES/FairPlay) "
+            "ولا توجد نسخة MP4 مباشرة، فلا يمكن تنزيله كملف. "
+            "المحتوى المحمي بـ DRM خارج نطاق الاستخراج.")
+    if not hls_url:
+        raise PlatformError(
+            "Vimeo يمنع استخراج هذا الفيديو بدون تسجيل دخول "
+            "(لا ملفات تشغيل في إعدادات المشغّل لهذا الرابط من IP الخادم).")
+    response = cffi_get(hls_url)
+    heights = hls_heights(response.text) if response is not None \
+        and response.status_code == 200 else []
+    return make_result(video.get("title") or "Vimeo", "Vimeo", thumbnail,
+                       video.get("duration"), url,
+                       hls_formats(request, url, "vimeo", heights))
+
+
+# ---- Dailymotion: player metadata + فحص m3u8
+
+def dailymotion_metadata(url: str):
+    match = re.search(r"/video/([a-z0-9]+)", url, re.I) or \
+        re.search(r"dai\.ly/([a-z0-9]+)", url, re.I)
+    if not match:
+        return None, None, None
+    video_id = match.group(1)
+    session = cffi_session()
+    response = cffi_get(
+        f"https://www.dailymotion.com/player/metadata/video/{video_id}",
+        headers={"Referer": f"https://www.dailymotion.com/video/{video_id}"},
+        session=session)
+    if response is None or response.status_code != 200:
+        return video_id, None, session
+    try:
+        return video_id, response.json(), session
+    except Exception:
+        return video_id, None, session
+
+
+def dailymotion_m3u8(metadata: dict):
+    for entries in (metadata.get("qualities") or {}).values():
+        for entry in entries or []:
+            if isinstance(entry, dict) and entry.get("url"):
+                return entry["url"]
+    return None
+
+
+def dailymotion_extract(url: str, request: Request):
+    video_id, metadata, session = dailymotion_metadata(url)
+    if not video_id or not metadata:
+        return None
+    m3u8_url = dailymotion_m3u8(metadata)
+    if not m3u8_url:
+        return None
+    probe = cffi_get(m3u8_url, session=session, headers={
+        "Referer": f"https://www.dailymotion.com/video/{video_id}"})
+    if probe is None or probe.status_code != 200:
+        status = probe.status_code if probe is not None else "timeout"
+        raise PlatformError(
+            f"Dailymotion يعرض بيانات الفيديو لكنه يحجب بث m3u8 من "
+            f"IP الخادم (HTTP {status}) حتى بمحاكاة متصفح، فلا يمكن "
+            f"تنزيله من هذا الخادم حاليًا؛ يحتاج IP غير محجوب/بروكسي سكني.")
+    thumbnails = metadata.get("thumbnails") or {}
+    thumbnail = thumbnails.get("720") or thumbnails.get("480")
+    return make_result(metadata.get("title") or "Dailymotion",
+                       "Dailymotion", thumbnail, metadata.get("duration"),
+                       url, hls_formats(request, url, "dm",
+                                         hls_heights(probe.text)))
+
+
+def platform_extract(url: str, request: Request):
+    """مستخرجات المنصات التي يفشل فيها yt-dlp؛ None = أكمل السلسلة."""
+    if host_is(url, "threads.com", "threads.net"):
+        return threads_extract(url, request)
+    if host_is(url, "tumblr.com"):
+        return tumblr_extract(url, request)
+    if host_is(url, "reddit.com", "redd.it", "redditmedia.com"):
+        return reddit_extract(url, request)
+    if host_is(url, "bilibili.com", "b23.tv"):
+        return bilibili_extract(url, request)
+    if host_is(url, "vimeo.com"):
+        return vimeo_extract(url, request)
+    if host_is(url, "dailymotion.com", "dai.ly"):
+        return dailymotion_extract(url, request)
+    return None
+
+
+def resolve_platform_stream(url: str, format_id: str):
+    """لـ/fetch: (رابط البث/الملف، ترويسات إضافية، هل هو ملف مباشر)."""
+    prefix, _, value = format_id.partition("-")
+    if prefix == "reddit":
+        video_id, _title, _thumb = reddit_video_id(url)
+        if video_id:
+            return f"https://v.redd.it/{video_id}/HLSPlaylist.m3u8", {}, False
+    elif prefix == "vimeo":
+        _video_id, config = vimeo_config(url)
+        if config:
+            hls_url = vimeo_hls_url(config)
+            if hls_url and "/drm/" not in hls_url:
+                return hls_url, {}, False
+            raise PlatformError("فيديو Vimeo هذا محمي بـ DRM فلا يمكن جلبه.")
+    elif prefix == "dm":
+        video_id, metadata, session = dailymotion_metadata(url)
+        if metadata:
+            m3u8_url = dailymotion_m3u8(metadata)
+            cookies = "; ".join(
+                f"{k}={v}" for k, v in session.cookies.get_dict().items())
+            headers = {"Referer":
+                       f"https://www.dailymotion.com/video/{video_id}"}
+            if cookies:
+                headers["Cookie"] = cookies
+            return m3u8_url, headers, False
+    elif prefix == "bili":
+        quality = int(value) if value.isdigit() else 64
+        _view, play = bilibili_playurl(url, quality)
+        if play and play.get("durl"):
+            return play["durl"][0]["url"], \
+                {"Referer": "https://www.bilibili.com/"}, True
+    return None, {}, False
 
 
 # ------------------------------------------------- 5) تنزيل الرابط كملف
@@ -978,6 +1581,14 @@ def extract(payload: ExtractRequest, request: Request,
     if direct:
         return direct
 
+    # 2ب) منصات يفشل فيها yt-dlp: مستخرجات بديلة بواجهات عامة
+    try:
+        platform_result = platform_extract(url, request)
+    except PlatformError as error:
+        raise HTTPException(status_code=422, detail=str(error))
+    if platform_result:
+        return platform_result
+
     # 3) منصات + أي صفحة ويب عبر yt-dlp (generic)
     ytdlp_error = ""
     try:
@@ -1032,6 +1643,62 @@ def fetch(url: str, format_id: str, background: BackgroundTasks,
         raise HTTPException(status_code=400, detail="معرّف الصيغة غير صالح.")
 
     workdir = tempfile.mkdtemp(prefix="nazzelha-")
+
+    # صيغ المنصات البديلة: reddit-<h>/vimeo-<h>/dm-<h> بث HLS يُجلب
+    # بـyt-dlp، وbili-<qn> ملف MP4 يحتاج Referer فيُبث عبر الخادم
+    if re.fullmatch(r"(reddit|vimeo|dm|bili)-\d+", format_id):
+        height = int(format_id.rsplit("-", 1)[1])
+        try:
+            stream_url, stream_headers, is_direct = \
+                resolve_platform_stream(url, format_id)
+        except PlatformError as error:
+            shutil.rmtree(workdir, ignore_errors=True)
+            raise HTTPException(status_code=422, detail=str(error))
+        if not stream_url:
+            shutil.rmtree(workdir, ignore_errors=True)
+            raise HTTPException(
+                status_code=422,
+                detail="تعذر إعادة استخراج رابط البث لهذه الصيغة؛ أعد الاستخراج ثم حاول.")
+        target = os.path.join(workdir, "video.mp4")
+        try:
+            if is_direct:
+                session = cffi_session()
+                with session.stream("GET", stream_url,
+                                    headers=stream_headers,
+                                    timeout=120) as response:
+                    if response.status_code != 200:
+                        raise RuntimeError(f"HTTP {response.status_code}")
+                    with open(target, "wb") as out:
+                        for chunk in response.iter_content(1024 * 256):
+                            out.write(chunk)
+            else:
+                extra = {
+                    "format": f"bv*[height<={height}]+ba/b[height<={height}]/b",
+                    "merge_output_format": "mp4",
+                    "outtmpl": os.path.join(workdir, "%(title).80s.%(ext)s"),
+                    "socket_timeout": 60,
+                }
+                if stream_headers:
+                    extra["http_headers"] = stream_headers
+                with yt_dlp.YoutubeDL(ytdlp_options(extra, stream_url)) as ydl:
+                    ydl.download([stream_url])
+        except Exception as error:
+            shutil.rmtree(workdir, ignore_errors=True)
+            raise HTTPException(
+                status_code=422,
+                detail=f"تعذر جلب الملف عبر الخادم. ({str(error)[:200]})")
+        files = [os.path.join(workdir, name) for name in os.listdir(workdir)
+                 if not name.endswith((".part", ".ytdl"))]
+        if not files or not probe_media_file(max(files, key=os.path.getsize)):
+            shutil.rmtree(workdir, ignore_errors=True)
+            raise HTTPException(
+                status_code=422,
+                detail="الملف الناتج ليس وسائط صالحة، فلم نرسله. جرّب جودة أخرى.")
+        biggest = max(files, key=os.path.getsize)
+        background.add_task(shutil.rmtree, workdir, ignore_errors=True)
+        return FileResponse(biggest, filename=os.path.basename(biggest),
+                            media_type="video/mp4")
+
     attempts = [None]
     if is_youtube(url):
         attempts += YOUTUBE_CLIENT_FALLBACKS
