@@ -392,14 +392,16 @@ struct MediaPlayerView: View {
             .onAppear {
                 if (item.kind == .video || item.kind == .audio),
                    let url = store.fileURL(for: item) {
-                    player = AVPlayer(url: url)
+                    let newPlayer = AVPlayer(url: url)
+                    newPlayer.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+                    newPlayer.preventsDisplaySleepDuringVideoPlayback = false
+                    try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+                    try? AVAudioSession.sharedInstance().setActive(true)
+                    player = newPlayer
                     player?.play()
                 }
             }
-            .onDisappear {
-                player?.pause()
-                player = nil
-            }
+            // لا إيقاف عند الإغلاق: التشغيل يكمل في الخلفية
         }
     }
 
@@ -409,7 +411,7 @@ struct MediaPlayerView: View {
             switch item.kind {
             case .video, .audio:
                 if let player {
-                    VideoPlayer(player: player)
+                    PlayerLayerView(player: player)
                         .ignoresSafeArea(edges: .bottom)
                 } else {
                     ProgressView().tint(.white)
@@ -488,7 +490,7 @@ struct PlaylistPlayerView: View {
                 Color.black.ignoresSafeArea()
                 VStack(spacing: 16) {
                     if let queuePlayer {
-                        VideoPlayer(player: queuePlayer)
+                        PlayerLayerView(player: queuePlayer)
                             .frame(maxHeight: 320)
                     } else {
                         ProgressView().tint(.white)
@@ -511,10 +513,7 @@ struct PlaylistPlayerView: View {
                 }
             }
             .onAppear { start() }
-            .onDisappear {
-                queuePlayer?.pause()
-                queuePlayer = nil
-            }
+            // لا إيقاف عند الإغلاق: القائمة تكمل في الخلفية
         }
     }
 
@@ -528,6 +527,8 @@ struct PlaylistPlayerView: View {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
         let player = AVQueuePlayer(items: playerItems)
+        player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+        player.preventsDisplaySleepDuringVideoPlayback = false
         queuePlayer = player
         currentTitle = items.first?.title ?? playlist.name
         player.play()

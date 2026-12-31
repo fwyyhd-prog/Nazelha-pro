@@ -14,13 +14,14 @@ final class BackgroundPlayer: ObservableObject {
     @Published var title: String = ""
     @Published var isPlaying = false
     private var timeObserver: Any?
+    private var statusObserver: NSKeyValueObservation?
+    private var artworkURL: String?
 
-    func play(url: URL, title: String, apiKey: String) {
+    func play(url: URL, title: String, apiKey: String, artworkURL: String? = nil) {
         stop()
         self.title = title
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .moviePlayback)
-        try? session.setActive(true)
+        self.artworkURL = artworkURL
+        activateAudioSession()
         let asset: AVURLAsset
         if apiKey.isEmpty {
             asset = AVURLAsset(url: url)
@@ -32,23 +33,88 @@ final class BackgroundPlayer: ObservableObject {
         let item = AVPlayerItem(asset: asset)
         let newPlayer = AVPlayer(playerItem: item)
         newPlayer.allowsExternalPlayback = true
+        // السبب الجذري لتوقف الخلفية سابقًا: بدون هذه السياسة يوقف
+        // النظام تشغيل الفيديو عند إطفاء الشاشة/الخروج من التطبيق
+        newPlayer.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+        newPlayer.preventsDisplaySleepDuringVideoPlayback = false
         player = newPlayer
         newPlayer.play()
         isPlaying = true
         setupRemoteCommands()
+        observeInterruptions()
+        loadArtwork()
         updateNowPlaying()
         timeObserver = newPlayer.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 1, preferredTimescale: 1), queue: .main
         ) { [weak self] _ in self?.updateNowPlaying() }
+        statusObserver = newPlayer.observe(\.timeControlStatus,
+                                           options: [.new]) { [weak self] player, _ in
+            DispatchQueue.main.async {
+                self?.isPlaying = player.timeControlStatus == .playing
+                self?.updateNowPlaying()
+            }
+        }
     }
+
+    private func activateAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .moviePlayback,
+                                 options: [.allowAirPlay])
+        try? session.setActive(true, options: .notifyOthersOnDeactivation)
+        UIApplication.shared.beginReceivingRemoteControlEvents()
+    }
+
+    private func observeInterruptions() {
+        NotificationCenter.default.removeObserver(
+            self, name: AVAudioSession.interruptionNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleInterruption(_:)),
+            name: AVAudioSession.interruptionNotification, object: nil)
+    }
+
+    @objc private func handleInterruption(_ note: Notification) {
+        guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        if type == .ended {
+            let optionsRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            if AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
+                .contains(.shouldResume) {
+                activateAudioSession()
+                player?.play()
+                isPlaying = true
+            }
+        }
+        updateNowPlaying()
+    }
+
+    private func loadArtwork() {
+        guard let artworkURL, let url = URL(string: artworkURL) else { return }
+        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+            guard let data, let image = UIImage(data: data) else { return }
+            DispatchQueue.main.async {
+                self?.artworkImage = image
+                self?.updateNowPlaying()
+            }
+        }.resume()
+    }
+
+    private var artworkImage: UIImage?
 
     func toggle() {
         guard let player else { return }
         if player.timeControlStatus == .playing {
             player.pause(); isPlaying = false
         } else {
+            activateAudioSession()
             player.play(); isPlaying = true
         }
+        updateNowPlaying()
+    }
+
+    func seek(by seconds: Double) {
+        guard let player, let item = player.currentItem else { return }
+        let target = max(0, item.currentTime().seconds + seconds)
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
         updateNowPlaying()
     }
 
@@ -57,18 +123,29 @@ final class BackgroundPlayer: ObservableObject {
             player.removeTimeObserver(timeObserver)
         }
         timeObserver = nil
+        statusObserver?.invalidate()
+        statusObserver = nil
         player?.pause()
         player = nil
         isPlaying = false
+        artworkImage = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        MPNowPlayingInfoCenter.default().playbackState = .stopped
     }
 
     private func setupRemoteCommands() {
         let center = MPRemoteCommandCenter.shared()
-        center.playCommand.removeTarget(nil)
-        center.pauseCommand.removeTarget(nil)
-        center.togglePlayPauseCommand.removeTarget(nil)
+        for command in [center.playCommand, center.pauseCommand,
+                        center.togglePlayPauseCommand,
+                        center.skipForwardCommand, center.skipBackwardCommand,
+                        center.changePlaybackPositionCommand] {
+            command.removeTarget(nil)
+            command.isEnabled = true
+        }
+        center.skipForwardCommand.preferredIntervals = [15]
+        center.skipBackwardCommand.preferredIntervals = [15]
         center.playCommand.addTarget { [weak self] _ in
+            self?.activateAudioSession()
             self?.player?.play(); self?.isPlaying = true; self?.updateNowPlaying()
             return .success
         }
@@ -78,6 +155,20 @@ final class BackgroundPlayer: ObservableObject {
         }
         center.togglePlayPauseCommand.addTarget { [weak self] _ in
             self?.toggle(); return .success
+        }
+        center.skipForwardCommand.addTarget { [weak self] _ in
+            self?.seek(by: 15); return .success
+        }
+        center.skipBackwardCommand.addTarget { [weak self] _ in
+            self?.seek(by: -15); return .success
+        }
+        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let event = event as? MPChangePlaybackPositionCommandEvent
+            else { return .commandFailed }
+            self?.player?.seek(to: CMTime(seconds: event.positionTime,
+                                           preferredTimescale: 600))
+            self?.updateNowPlaying()
+            return .success
         }
     }
 
@@ -93,7 +184,40 @@ final class BackgroundPlayer: ObservableObject {
         if duration.isFinite && duration > 0 {
             info[MPMediaItemPropertyPlaybackDuration] = duration
         }
+        if let artworkImage {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(
+                boundsSize: artworkImage.size) { _ in artworkImage }
+        }
+        info[MPNowPlayingInfoPropertyMediaType] =
+            MPNowPlayingInfoMediaType.video.rawValue
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().playbackState =
+            player.timeControlStatus == .playing ? .playing : .paused
+    }
+}
+
+/// عرض فيديو بـAVPlayerLayer مباشرة — SwiftUI VideoPlayer كان يوقف
+/// التشغيل عند الانتقال للخلفية، وAVPlayerLayer مع سياسة الخلفية يكمل.
+struct PlayerLayerView: UIViewRepresentable {
+    let player: AVPlayer
+
+    final class PlayerUIView: UIView {
+        override class var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    }
+
+    func makeUIView(context: Context) -> PlayerUIView {
+        let view = PlayerUIView()
+        view.playerLayer.player = player
+        view.playerLayer.videoGravity = .resizeAspect
+        view.backgroundColor = .black
+        return view
+    }
+
+    func updateUIView(_ uiView: PlayerUIView, context: Context) {
+        if uiView.playerLayer.player !== player {
+            uiView.playerLayer.player = player
+        }
     }
 }
 
@@ -275,7 +399,7 @@ struct YouTubePlayView: View {
     private var playerSection: some View {
         VStack(spacing: 12) {
             if let player = bgPlayer.player {
-                VideoPlayer(player: player)
+                PlayerLayerView(player: player)
                     .frame(height: 220)
                     .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
@@ -358,7 +482,9 @@ struct YouTubePlayView: View {
             URLQueryItem(name: "format_id", value: format.id)
         ]
         guard let url = components.url else { return }
-        bgPlayer.play(url: url, title: result.title, apiKey: store.settings.apiKey)
+        bgPlayer.play(url: url, title: result.title,
+                      apiKey: store.settings.apiKey,
+                      artworkURL: result.thumbnail)
     }
 }
 
@@ -368,10 +494,11 @@ struct YouTubeBrowserView: View {
     @Environment(\.dismiss) private var dismiss
     let onPlay: (String) -> Void
     @State private var currentURL: URL?
+    @State private var pipRequested = 0
 
     var body: some View {
         NavigationStack {
-            YouTubeWebView(currentURL: $currentURL)
+            YouTubeWebView(currentURL: $currentURL, pipRequested: pipRequested)
                 .ignoresSafeArea(edges: .bottom)
                 .navigationTitle("يوتيوب")
                 .navigationBarTitleDisplayMode(.inline)
@@ -380,7 +507,13 @@ struct YouTubeBrowserView: View {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("إغلاق") { dismiss() }
                     }
-                    ToolbarItem(placement: .bottomBar) {
+                    ToolbarItemGroup(placement: .bottomBar) {
+                        Button {
+                            pipRequested += 1
+                        } label: {
+                            Label("صورة داخل صورة", systemImage: "pip.enter")
+                        }
+                        Spacer()
                         Button {
                             if let url = currentURL?.absoluteString {
                                 onPlay(url)
@@ -399,12 +532,14 @@ struct YouTubeBrowserView: View {
 
 struct YouTubeWebView: UIViewRepresentable {
     @Binding var currentURL: URL?
+    var pipRequested: Int = 0
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
+        config.allowsPictureInPictureMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
@@ -416,9 +551,20 @@ struct YouTubeWebView: UIViewRepresentable {
         return webView
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        if pipRequested > context.coordinator.lastPipRequest {
+            context.coordinator.lastPipRequest = pipRequested
+            // صورة داخل صورة من مشغّل الصفحة: تكمل عند الخروج من التطبيق
+            uiView.evaluateJavaScript("""
+            (function(){var v=document.querySelector('video');
+            if(v&&v.webkitSetPresentationMode){
+              v.webkitSetPresentationMode('picture-in-picture');}})();
+            """)
+        }
+    }
 
     final class Coordinator: NSObject, WKNavigationDelegate {
+        var lastPipRequest = 0
         let parent: YouTubeWebView
         init(parent: YouTubeWebView) { self.parent = parent }
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

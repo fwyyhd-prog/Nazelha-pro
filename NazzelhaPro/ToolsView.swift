@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -150,6 +151,8 @@ struct ConvertView: View {
     @State private var statusMessage: String?
     @State private var showImporter = false
     @State private var showLibraryPicker = false
+    @State private var photoItem: PhotosPickerItem?
+    @State private var showPhotoPicker = false
 
     private var targets: [ConvertEngine.Target] {
         if mode == .compress {
@@ -197,12 +200,20 @@ struct ConvertView: View {
                     Button("إغلاق") { dismiss() }
                 }
             }
-            .fileImporter(isPresented: $showImporter,
-                          allowedContentTypes: [.movie, .audio, .image, .data],
-                          allowsMultipleSelection: false) { result in
-                if case .success(let urls) = result, let url = urls.first {
-                    pick(url)
+            // منتقي مستندات بنسخ فعلي يقبل أي ملف — fileImporter بأنواع
+            // محدودة كان يظلّل أغلب الملفات فلا تُختار أصلًا
+            .sheet(isPresented: $showImporter) {
+                DocumentPickerView { url in
+                    showImporter = false
+                    if let url { pick(url) }
                 }
+            }
+            .photosPicker(isPresented: $showPhotoPicker,
+                          selection: $photoItem,
+                          matching: .any(of: [.videos, .images]))
+            .onChange(of: photoItem) { _, item in
+                guard let item else { return }
+                Task { await pickPhoto(item) }
             }
             .sheet(isPresented: $showLibraryPicker) {
                 LibraryPickerView { item in
@@ -261,7 +272,20 @@ struct ConvertView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                Button {
+                    showPhotoPicker = true
+                } label: {
+                    Label("من الصور", systemImage: "photo.on.rectangle")
+                        .font(.subheadline.bold())
+                        .frame(maxWidth: .infinity).padding(.vertical, 13)
+                        .background(Theme.magenta.opacity(0.9))
+                        .foregroundStyle(.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(.plain)
             }
+            Text("يقبل أي ملف: فيديو، صوت، صورة، أو أي صيغة أخرى من الملفات.")
+                .font(.caption).foregroundStyle(.white.opacity(0.6))
         }
         .padding(18).cardStyle()
     }
@@ -335,18 +359,60 @@ struct ConvertView: View {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
         // انسخ للمؤقت لأن صلاحية الوصول تنتهي
-        let copy = FileManager.default.temporaryDirectory
-            .appendingPathComponent(url.lastPathComponent)
-        try? FileManager.default.removeItem(at: copy)
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("azhalni-convert-\(UUID().uuidString)")
         do {
+            try FileManager.default.createDirectory(
+                at: folder, withIntermediateDirectories: true)
+            let copy = folder.appendingPathComponent(
+                url.lastPathComponent.isEmpty ? "file" : url.lastPathComponent)
             try FileManager.default.copyItem(at: url, to: copy)
-            sourceURL = copy
-            sourceName = url.deletingPathExtension().lastPathComponent
-            sourceKind = PlatformDetector.directExtensions[url.pathExtension.lowercased()] ?? .file
-            selectedTarget = targets.first
+            adopt(copy, displayName: url.deletingPathExtension().lastPathComponent)
         } catch {
             statusMessage = "تعذر قراءة الملف: \(error.localizedDescription)"
         }
+    }
+
+    private func pickPhoto(_ item: PhotosPickerItem) async {
+        do {
+            guard let data = try await item.loadTransferable(type: Data.self)
+            else {
+                statusMessage = "تعذر قراءة العنصر من الصور."
+                return
+            }
+            let type = item.supportedContentTypes.first
+            let ext = type?.preferredFilenameExtension ?? "mov"
+            let folder = FileManager.default.temporaryDirectory
+                .appendingPathComponent("azhalni-convert-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(
+                at: folder, withIntermediateDirectories: true)
+            let copy = folder.appendingPathComponent("photo.\(ext)")
+            try data.write(to: copy)
+            adopt(copy, displayName: "من الصور")
+        } catch {
+            statusMessage = "تعذر قراءة العنصر من الصور: \(error.localizedDescription)"
+        }
+        photoItem = nil
+    }
+
+    private func adopt(_ copy: URL, displayName: String) {
+        sourceURL = copy
+        sourceName = displayName.isEmpty ? copy.lastPathComponent : displayName
+        sourceKind = Self.kind(for: copy)
+        selectedTarget = ConvertEngine.targets(for: sourceKind)
+            .first { $0.ext != copy.pathExtension.lowercased() }
+        statusMessage = nil
+    }
+
+    static func kind(for url: URL) -> MediaKind {
+        let ext = url.pathExtension.lowercased()
+        if let known = PlatformDetector.directExtensions[ext] { return known }
+        if let type = UTType(filenameExtension: ext) {
+            if type.conforms(to: .movie) || type.conforms(to: .video) { return .video }
+            if type.conforms(to: .audio) { return .audio }
+            if type.conforms(to: .image) { return .image }
+        }
+        return .file
     }
 
     private func runConvert() async {
@@ -358,10 +424,21 @@ struct ConvertView: View {
         do {
             let output: URL
             if target.local {
-                output = try await ConvertEngine.convertLocal(
-                    source: sourceURL, target: target, height: height
-                ) { value in
-                    DispatchQueue.main.async { progress = value }
+                do {
+                    output = try await ConvertEngine.convertLocal(
+                        source: sourceURL, target: target, height: height
+                    ) { value in
+                        DispatchQueue.main.async { progress = value }
+                    }
+                } catch {
+                    // بديل تلقائي: ما لا يحوّله الجهاز يحوّله الخادم
+                    statusMessage = "التحويل المحلي تعذر، أجرّب عبر الخادم…"
+                    progress = 0.4
+                    output = try await ConvertEngine.convertViaServer(
+                        source: sourceURL, target: target, height: height,
+                        serverURL: store.settings.serverURL,
+                        apiKey: store.settings.apiKey)
+                    progress = 1
                 }
             } else {
                 progress = 0.4
@@ -419,6 +496,41 @@ struct LibraryPickerView: View {
                     Button("إغلاق") { dismiss() }
                 }
             }
+        }
+    }
+}
+
+/// منتقي مستندات يقبل أي ملف وينسخه فعليًا داخل التطبيق (asCopy)،
+/// فلا صلاحيات أمنية منتهية ولا ملفات مظللة.
+struct DocumentPickerView: UIViewControllerRepresentable {
+    let onPick: (URL?) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(
+            forOpeningContentTypes: [.item, .data, .movie, .audio, .image],
+            asCopy: true)
+        picker.delegate = context.coordinator
+        picker.allowsMultipleSelection = false
+        picker.shouldShowFileExtensions = true
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController,
+                                context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: (URL?) -> Void
+        init(onPick: @escaping (URL?) -> Void) { self.onPick = onPick }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController,
+                            didPickDocumentsAt urls: [URL]) {
+            onPick(urls.first)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onPick(nil)
         }
     }
 }

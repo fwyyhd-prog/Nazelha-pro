@@ -18,6 +18,8 @@
 الاستخدام للمحتوى الذي يملك المستخدم حق تنزيله فقط.
 """
 
+import base64
+import copy
 import ipaddress
 import json
 import os
@@ -25,6 +27,8 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -277,6 +281,34 @@ def is_youtube(url: str) -> bool:
     return host in ("youtube.com", "youtu.be") or host.endswith(".youtube.com")
 
 
+_COOKIES_FILE = None
+
+
+def youtube_cookies_file():
+    """كوكيز يوتيوب اختيارية من بيئة الخادم (قرار صاحب الخادم فقط):
+    YOUTUBE_COOKIES_B64 (محتوى cookies.txt بصيغة Netscape مشفرًا base64)
+    أو YOUTUBE_COOKIES_FILE (مسار ملف على الخادم). غائبة افتراضيًا."""
+    global _COOKIES_FILE
+    if _COOKIES_FILE is not None:
+        return _COOKIES_FILE or None
+    path = os.environ.get("YOUTUBE_COOKIES_FILE", "").strip()
+    if path and os.path.exists(path):
+        _COOKIES_FILE = path
+        return path
+    encoded = os.environ.get("YOUTUBE_COOKIES_B64", "").strip()
+    if encoded:
+        try:
+            target = os.path.join(tempfile.gettempdir(), "azhalni-yt-cookies.txt")
+            with open(target, "wb") as handle:
+                handle.write(base64.b64decode(encoded))
+            _COOKIES_FILE = target
+            return target
+        except Exception:
+            pass
+    _COOKIES_FILE = ""
+    return None
+
+
 def ytdlp_options(extra: dict | None = None, url: str = "") -> dict:
     options = {
         "quiet": True,
@@ -285,6 +317,11 @@ def ytdlp_options(extra: dict | None = None, url: str = "") -> dict:
         "socket_timeout": 30,
         "retries": 5,
         "fragment_retries": 5,
+        # بروكسي اختياري من بيئة الخادم (قرار صاحب الخادم؛ غائب افتراضيًا)
+        **({"proxy": os.environ["PROXY_URL"].strip()}
+           if os.environ.get("PROXY_URL", "").strip() else {}),
+        **({"cookiefile": youtube_cookies_file()}
+           if is_youtube(url) and youtube_cookies_file() else {}),
         # لا نفرض UA آيفون على عملاء يوتيوب (tv/android_vr...) — عدم
         # التطابق يرفع احتمال فحص البوت؛ yt-dlp يضع UA العميل الصحيح
         **({} if is_youtube(url) else {"http_headers": {"User-Agent": USER_AGENT}}),
@@ -300,27 +337,90 @@ def ytdlp_options(extra: dict | None = None, url: str = "") -> dict:
     return options
 
 
-# عملاء مشغّل بديلة عند حجب IP الخادم (bot check) في العميل الافتراضي
-YOUTUBE_CLIENT_FALLBACKS = (
-    ["tv_downgraded"], ["web_embedded"], ["android_vr"], ["tv"],
-    ["mweb"], ["ios"], ["web_safari"], ["android"],
+# محاولات عملاء يوتيوب عند حجب IP الخادم (bot check): كل محاولة
+# (عملاء، فرض PO token، محاكاة متصفح). العملاء الجدد tv_samsung/visionos
+# هم افتراضي yt-dlp الحديث، وmweb/web مع fetch_pot=always يستخدمان
+# مزوّد bgutil فعليًا (PO token لا يُطلب تلقائيًا لكل عميل).
+YOUTUBE_ATTEMPTS = (
+    (None, None, None),
+    (["tv_samsung"], None, None),
+    (["visionos"], None, None),
+    (["mweb"], "always", None),
+    (["web"], "always", "chrome"),
+    (["android_vr"], None, None),
+    (["tv_downgraded"], None, None),
+    (["web_embedded"], None, None),
+    (["ios"], None, None),
+    (["tv_simply"], None, None),
+    (["web_safari"], "always", None),
+    (["android"], None, None),
+    (["tv"], None, None),
 )
+# للتوافق مع أي استعمال قديم
+YOUTUBE_CLIENT_FALLBACKS = tuple(a[0] for a in YOUTUBE_ATTEMPTS[1:])
+
+_LAST_GOOD_YT_ATTEMPT = None
+_EXTRACT_CACHE: dict = {}
+_EXTRACT_CACHE_TTL = 1800  # روابط الصيغ تعيش ساعات؛ ٣٠ دقيقة آمنة
 
 
-def ytdlp_extract(url: str) -> dict:
-    attempts = [None]
-    if is_youtube(url):
-        attempts += YOUTUBE_CLIENT_FALLBACKS
+def _yt_attempt_extra(attempt, base: dict | None = None) -> dict:
+    clients, fetch_pot, impersonate = attempt
+    extra = dict(base or {})
+    yt_args = {}
+    if clients:
+        yt_args["player_client"] = clients
+    if fetch_pot:
+        yt_args["fetch_pot"] = [fetch_pot]
+    if yt_args:
+        extra["extractor_args"] = {"youtube": yt_args}
+    if impersonate:
+        try:
+            from yt_dlp.networking.impersonate import ImpersonateTarget
+            extra["impersonate"] = ImpersonateTarget.from_str(impersonate)
+        except Exception:
+            pass
+    return extra
+
+
+def _ordered_yt_attempts():
+    attempts = list(YOUTUBE_ATTEMPTS)
+    if _LAST_GOOD_YT_ATTEMPT in attempts:
+        attempts.remove(_LAST_GOOD_YT_ATTEMPT)
+        attempts.insert(0, _LAST_GOOD_YT_ATTEMPT)
+    return attempts
+
+
+def ytdlp_extract(url: str, use_cache: bool = True) -> dict:
+    global _LAST_GOOD_YT_ATTEMPT
+    if use_cache:
+        cached = _EXTRACT_CACHE.get(url)
+        if cached and time.time() - cached[0] < _EXTRACT_CACHE_TTL:
+            return copy.deepcopy(cached[1])
+    if not is_youtube(url):
+        with yt_dlp.YoutubeDL(
+                ytdlp_options({"skip_download": True}, url)) as ydl:
+            info = ydl.extract_info(url, download=False)
+        if info and (info.get("formats") or info.get("url")
+                     or info.get("_type") == "playlist"):
+            _EXTRACT_CACHE[url] = (time.time(), copy.deepcopy(info))
+            return info
+        raise RuntimeError("no formats")
     last_error = None
-    for clients in attempts:
-        extra = {"skip_download": True}
-        if clients:
-            extra["extractor_args"] = {"youtube": {"player_client": clients}}
+    for attempt in _ordered_yt_attempts():
+        extra = _yt_attempt_extra(attempt, {
+            "skip_download": True,
+            "socket_timeout": 20,
+            "retries": 2,
+            "extractor_retries": 0,
+        })
         try:
             with yt_dlp.YoutubeDL(ytdlp_options(extra, url)) as ydl:
                 info = ydl.extract_info(url, download=False)
             if info and (info.get("formats") or info.get("url")
                          or info.get("_type") == "playlist"):
+                _LAST_GOOD_YT_ATTEMPT = attempt
+                _EXTRACT_CACHE[url] = (time.time(), copy.deepcopy(info))
                 return info
             last_error = RuntimeError("no formats")
         except Exception as error:  # جرّب العميل التالي
@@ -1518,6 +1618,68 @@ def probe_media_file(path: str) -> bool:
     except Exception:
         return False
 
+def download_cached_format(url: str, format_id: str, workdir: str) -> bool:
+    """ينزّل صيغة (أو فيديو+صوت مدمجين) من روابط استخراج مخزّن حديثًا.
+    يعيد False إن لا كاش/لا صيغة مطابقة، ويرمي عند فشل تنزيل فعلي."""
+    cached = _EXTRACT_CACHE.get(url)
+    if not cached or time.time() - cached[0] >= _EXTRACT_CACHE_TTL:
+        return False
+    info = cached[1]
+    formats = {str(f.get("format_id")): f for f in (info.get("formats") or [])}
+    wanted = format_id.split("+")
+    # صيغ الدمج العامة مثل 137+ba: ba = أفضل صوت
+    resolved = []
+    for part in wanted:
+        if part in formats:
+            resolved.append(formats[part])
+        elif part in ("ba", "bestaudio"):
+            audios = [f for f in formats.values()
+                      if f.get("acodec") not in (None, "none")
+                      and f.get("vcodec") in (None, "none") and f.get("url")]
+            if not audios:
+                return False
+            resolved.append(max(audios, key=lambda f: f.get("abr") or 0))
+        else:
+            return False
+    if any(not f.get("url") or "m3u8" in (f.get("protocol") or "")
+           for f in resolved):
+        return False  # البث يُترك لـyt-dlp
+    paths = []
+    for index, fmt in enumerate(resolved):
+        ext = (fmt.get("ext") or "mp4").lower()
+        path = os.path.join(workdir, f"part{index}.{ext}")
+        headers = dict(fmt.get("http_headers") or {})
+        headers.setdefault("User-Agent", USER_AGENT)
+        request = urllib.request.Request(fmt["url"], headers=headers)
+        with urllib.request.urlopen(request, timeout=120) as response, \
+                open(path, "wb") as out:
+            shutil.copyfileobj(response, out, 1024 * 256)
+        if os.path.getsize(path) < 1024:
+            raise RuntimeError("direct download too small")
+        paths.append(path)
+    title = re.sub(r"[^\w\- ]+", "", info.get("title") or "video")[:80].strip() or "video"
+    if len(paths) == 1:
+        ext = os.path.splitext(paths[0])[1] or ".mp4"
+        os.rename(paths[0], os.path.join(workdir, f"{title}{ext}"))
+        return True
+    merged = os.path.join(workdir, f"{title}.mp4")
+    proc = subprocess.run(
+        ["ffmpeg", "-y", "-i", paths[0], "-i", paths[1],
+         "-c", "copy", "-movflags", "+faststart", merged],
+        capture_output=True, text=True, timeout=600)
+    if proc.returncode != 0 or not probe_media_file(merged):
+        proc = subprocess.run(
+            ["ffmpeg", "-y", "-i", paths[0], "-i", paths[1],
+             "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac",
+             "-movflags", "+faststart", merged],
+            capture_output=True, text=True, timeout=900)
+        if proc.returncode != 0:
+            raise RuntimeError(f"ffmpeg merge failed: {(proc.stderr or '')[-200:]}")
+    for path in paths:
+        os.remove(path)
+    return True
+
+
 # ---------------------------------------------------------------- routes
 
 def pot_provider_up() -> bool:
@@ -1528,8 +1690,86 @@ def pot_provider_up() -> bool:
         return False
 
 
+# فحص ذاتي دوري من IP الخادم نفسه: يثبت هل يوتيوب/تيك توك يعملان
+# فعليًا من هذا الخادم، ويظهر في /health دون مفتاح (لا بيانات مستخدم).
+_SELFTEST: dict = {"checked_at": None, "running": False}
+_SELFTEST_LOCK = threading.Lock()
+_SELFTEST_YT_URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+_SELFTEST_TT_URL = "https://soundcloud.com/ethmusic/lostin-powers-she-so-heavy"
+
+
+def _selftest_youtube() -> dict:
+    attempts = []
+    for attempt in _ordered_yt_attempts():
+        clients = attempt[0] or ["default"]
+        extra = _yt_attempt_extra(attempt, {
+            "skip_download": True, "socket_timeout": 20,
+            "retries": 1, "extractor_retries": 0})
+        try:
+            with yt_dlp.YoutubeDL(
+                    ytdlp_options(extra, _SELFTEST_YT_URL)) as ydl:
+                info = ydl.extract_info(_SELFTEST_YT_URL, download=False)
+            formats = info.get("formats") or []
+            progressive = [f for f in formats
+                           if f.get("url")
+                           and f.get("vcodec") not in (None, "none")
+                           and f.get("acodec") not in (None, "none")
+                           and (f.get("protocol") or "").startswith("http")]
+            download_ok = False
+            if progressive:
+                fmt = min(progressive, key=lambda f: f.get("height") or 9999)
+                headers = dict(fmt.get("http_headers") or {})
+                headers["Range"] = "bytes=0-262143"
+                request = urllib.request.Request(fmt["url"], headers=headers)
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    head = response.read(262144)
+                download_ok = len(head) > 10000 and b"ftyp" in head[:64]
+            attempts.append({"client": "+".join(clients), "ok": True,
+                             "formats": len(formats),
+                             "download_probe_ok": download_ok})
+            return {"ok": True, "client": "+".join(clients),
+                    "formats": len(formats),
+                    "download_probe_ok": download_ok, "attempts": attempts}
+        except Exception as error:
+            text = str(error).replace("\n", " ")
+            kind = ("bot_check" if "not a bot" in text.lower()
+                    or "confirm you" in text.lower() else text[:120])
+            attempts.append({"client": "+".join(clients), "ok": False,
+                             "error": kind})
+    return {"ok": False, "attempts": attempts}
+
+
+def _run_selftest() -> None:
+    with _SELFTEST_LOCK:
+        if _SELFTEST.get("running"):
+            return
+        _SELFTEST["running"] = True
+    try:
+        result = {"checked_at": int(time.time()), "running": False,
+                  "youtube": _selftest_youtube()}
+        try:
+            info = ytdlp_extract(_SELFTEST_TT_URL, use_cache=False)
+            result["soundcloud"] = {"ok": bool(info.get("formats")),
+                                    "formats": len(info.get("formats") or [])}
+        except Exception as error:
+            result["soundcloud"] = {"ok": False,
+                                "error": str(error).replace("\n", " ")[:120]}
+        with _SELFTEST_LOCK:
+            _SELFTEST.clear()
+            _SELFTEST.update(result)
+    finally:
+        with _SELFTEST_LOCK:
+            _SELFTEST["running"] = False
+
+
+threading.Thread(target=_run_selftest, daemon=True).start()
+
+
 @app.get("/health")
-def health():
+def health(selftest: int = 0):
+    if selftest and (not _SELFTEST.get("checked_at")
+                     or time.time() - _SELFTEST["checked_at"] > 600):
+        threading.Thread(target=_run_selftest, daemon=True).start()
     return {
         "status": "ok",
         "service": "nazzelha-pro-extractor",
@@ -1537,6 +1777,9 @@ def health():
         "auth_configured": bool(API_KEY),
         "deno_available": bool(shutil.which("deno")),
         "pot_provider": pot_provider_up(),
+        "youtube_cookies_configured": bool(youtube_cookies_file()),
+        "proxy_configured": bool(os.environ.get("PROXY_URL", "").strip()),
+        "selftest": dict(_SELFTEST),
     }
 
 
@@ -1605,8 +1848,9 @@ def extract(payload: ExtractRequest, request: Request,
     if is_youtube(url):
         lowered_yt = ytdlp_error.lower()
         if "not a bot" in lowered_yt or "confirm you" in lowered_yt:
-            detail = ("يوتيوب حجب طلب الخادم مؤقتًا بفحص البوت (الفيديو ليس خاصًا). "
-                      "أعد المحاولة بعد قليل؛ وإن تكرر فالحل كوكيز حساب يوتيوب على الخادم أو بروكسي سكني.")
+            detail = ("يوتيوب حجب IP الخادم بفحص البوت رغم تجربة كل العملاء وPO token "
+                      "(الفيديو ليس خاصًا). التحميل من بقية المنصات يعمل. "
+                      "لفتح يوتيوب: كوكيز حساب يوتيوب على الخادم أو بروكسي سكني — قرارك.")
         elif "private video" in lowered_yt or "this video is private" in lowered_yt:
             detail = "هذا الفيديو خاص فعلًا، فلا يمكن استخراجه."
         elif "age" in lowered_yt:
@@ -1699,29 +1943,34 @@ def fetch(url: str, format_id: str, background: BackgroundTasks,
         return FileResponse(biggest, filename=os.path.basename(biggest),
                             media_type="video/mp4")
 
-    attempts = [None]
-    if is_youtube(url):
-        attempts += YOUTUBE_CLIENT_FALLBACKS
-    last_error = None
+    # أولًا: تنزيل مباشر من روابط الصيغ المستخرجة قبل قليل (الكاش) —
+    # بلا إعادة استخراج قد تصطدم بفحص البوت مرة ثانية
     downloaded = False
-    for clients in attempts:
-        extra = {
-            "format": format_id,
-            "merge_output_format": "mp4",
-            "outtmpl": os.path.join(workdir, "%(title).80s.%(ext)s"),
-            "socket_timeout": 60,
-        }
-        if clients:
-            extra["extractor_args"] = {"youtube": {"player_client": clients}}
-        try:
-            with yt_dlp.YoutubeDL(ytdlp_options(extra, url)) as ydl:
-                ydl.download([url])
-            downloaded = True
-            break
-        except Exception as error:
-            last_error = error
-            for name in os.listdir(workdir):  # نظّف بقايا المحاولة الفاشلة
-                os.remove(os.path.join(workdir, name))
+    last_error = None
+    try:
+        downloaded = download_cached_format(url, format_id, workdir)
+    except Exception as error:
+        last_error = error
+        for name in os.listdir(workdir):
+            os.remove(os.path.join(workdir, name))
+    if not downloaded:
+        attempts = _ordered_yt_attempts() if is_youtube(url) else [(None, None, None)]
+        for attempt in attempts:
+            extra = _yt_attempt_extra(attempt, {
+                "format": format_id,
+                "merge_output_format": "mp4",
+                "outtmpl": os.path.join(workdir, "%(title).80s.%(ext)s"),
+                "socket_timeout": 60,
+            })
+            try:
+                with yt_dlp.YoutubeDL(ytdlp_options(extra, url)) as ydl:
+                    ydl.download([url])
+                downloaded = True
+                break
+            except Exception as error:
+                last_error = error
+                for name in os.listdir(workdir):  # نظّف بقايا المحاولة الفاشلة
+                    os.remove(os.path.join(workdir, name))
     if not downloaded:
         shutil.rmtree(workdir, ignore_errors=True)
         raise HTTPException(

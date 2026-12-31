@@ -44,8 +44,8 @@ struct HomeView: View {
                 ScrollView {
                     VStack(spacing: 20) {
                         header
-                        featureDock
-                        platformGrid
+                        // خانة التحميل أول شيء بعد العنوان (طلب فهد)،
+                        // وأيقونات المنصات آخر شيء تحت
                         if clipboardHasURL && urlText.isEmpty {
                             clipboardBanner
                         }
@@ -85,7 +85,9 @@ struct HomeView: View {
                             resultCard(result)
                         }
                         batchCard
+                        featureDock
                         howItWorksCard
+                        platformGrid
                     }
                     .padding(20)
                 }
