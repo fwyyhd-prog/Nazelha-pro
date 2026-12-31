@@ -283,6 +283,8 @@ def ytdlp_options(extra: dict | None = None, url: str = "") -> dict:
         "no_warnings": True,
         "noplaylist": True,
         "socket_timeout": 30,
+        "retries": 5,
+        "fragment_retries": 5,
         # لا نفرض UA آيفون على عملاء يوتيوب (tv/android_vr...) — عدم
         # التطابق يرفع احتمال فحص البوت؛ yt-dlp يضع UA العميل الصحيح
         **({} if is_youtube(url) else {"http_headers": {"User-Agent": USER_AGENT}}),
@@ -480,7 +482,7 @@ def build_formats(info: dict, page_url: str, request: Request) -> list:
 
     # خيار دمج: أعلى فيديو نظيف بدون صوت + أفضل صوت، عبر الخادم
     silent_videos = [f for f in formats
-                     if f["kind"] == "video" and not f["has_audio"] and not f["_stream"]]
+                     if f["kind"] == "video" and not f["has_audio"]]
     audios = [f for f in formats if f["kind"] == "audio"]
     if silent_videos and audios:
         best_silent = sorted(
