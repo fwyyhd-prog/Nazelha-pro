@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import urllib.error
 import urllib.parse
@@ -271,21 +272,127 @@ def probe_direct_file(url: str):
 
 # ------------------------------------------------- 2+3) yt-dlp
 
-def ytdlp_extract(url: str) -> dict:
+def is_youtube(url: str) -> bool:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return host in ("youtube.com", "youtu.be") or host.endswith(".youtube.com")
+
+
+def ytdlp_options(extra: dict | None = None) -> dict:
     options = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "skip_download": True,
         "socket_timeout": 30,
         "http_headers": {"User-Agent": USER_AGENT},
+        # يوتيوب الحديث يحتاج محرك JS (deno) لحل تحديات المشغّل؛
+        # بدونه تختفي أغلب الصيغ أو يفشل الاستخراج كليًا
+        "js_runtimes": {"deno": {}},
     }
-    with yt_dlp.YoutubeDL(options) as ydl:
-        return ydl.extract_info(url, download=False)
+    if extra:
+        options.update(extra)
+    return options
+
+
+# عملاء مشغّل بديلة عند حجب IP الخادم (bot check) في العميل الافتراضي
+YOUTUBE_CLIENT_FALLBACKS = (
+    ["android_vr"], ["tv"], ["ios"], ["web_safari"], ["mweb"],
+)
+
+
+def ytdlp_extract(url: str) -> dict:
+    attempts = [None]
+    if is_youtube(url):
+        attempts += YOUTUBE_CLIENT_FALLBACKS
+    last_error = None
+    for clients in attempts:
+        extra = {"skip_download": True}
+        if clients:
+            extra["extractor_args"] = {"youtube": {"player_client": clients}}
+        try:
+            with yt_dlp.YoutubeDL(ytdlp_options(extra)) as ydl:
+                info = ydl.extract_info(url, download=False)
+            if info and (info.get("formats") or info.get("url")
+                         or info.get("_type") == "playlist"):
+                return info
+            last_error = RuntimeError("no formats")
+        except Exception as error:  # جرّب العميل التالي
+            last_error = error
+    raise last_error or RuntimeError("extraction failed")
+
+
+def youtube_formats(info: dict, page_url: str, request: Request) -> list:
+    """خيارات يوتيوب تفتح على iOS فقط: فيديو H.264 (avc1) + صوت AAC
+    مدمجين عبر الخادم لكل جودة، وصوت M4A. لا WebM/VP9/AV1 ولا فيديو
+    صامت ولا storyboard — كلها ملفات لا تفتح أو ناقصة على الآيفون."""
+    raw = info.get("formats") or []
+    audios = [f for f in raw
+              if (f.get("acodec") or "").startswith("mp4a")
+              and f.get("vcodec") in (None, "none")
+              and f.get("format_id")]
+    best_audio = max(audios, key=lambda f: f.get("abr") or 0, default=None)
+    by_height = {}
+    for fmt in raw:
+        if not (fmt.get("vcodec") or "").startswith("avc1"):
+            continue
+        if fmt.get("ext") in ("mhtml",) or not fmt.get("format_id"):
+            continue
+        height = fmt.get("height")
+        if not height:
+            continue
+        progressive = bool(fmt.get("acodec") and fmt["acodec"] != "none")
+        current = by_height.get(height)
+        # فضّل الأعلى معدلًا؛ وعند التساوي فضّل المدمج أصلًا
+        # https مباشر أثبت من m3u8 عند التنزيل من IP الخادم
+        score = (1 if (fmt.get("protocol") or "").startswith("http") else 0,
+                 fmt.get("tbr") or 0, 1 if progressive else 0)
+        if current is None or score > current[0]:
+            by_height[height] = (score, fmt, progressive)
+    formats = []
+    for height in sorted(by_height, reverse=True):
+        _score, fmt, progressive = by_height[height]
+        if progressive:
+            format_id = str(fmt["format_id"])
+        elif best_audio:
+            format_id = f"{fmt['format_id']}+{best_audio['format_id']}"
+        else:
+            continue  # فيديو صامت بلا صوت متاح: لا نعرضه
+        size = fmt.get("filesize") or fmt.get("filesize_approx")
+        if size and not progressive and best_audio:
+            size += best_audio.get("filesize") or best_audio.get("filesize_approx") or 0
+        formats.append({
+            "id": format_id,
+            "label": f"{height}p MP4 مع الصوت",
+            "kind": "video",
+            "url": fetch_url(request, page_url, format_id),
+            "ext": "mp4",
+            "filesize": size,
+            "width": fmt.get("width"),
+            "height": height,
+            "abr": None,
+            "has_audio": True,
+            "watermark": False,
+        })
+    if best_audio:
+        formats.append({
+            "id": str(best_audio["format_id"]),
+            "label": f"صوت {int(best_audio['abr'])}kbps M4A"
+                     if best_audio.get("abr") else "صوت M4A",
+            "kind": "audio",
+            "url": fetch_url(request, page_url, str(best_audio["format_id"])),
+            "ext": "m4a",
+            "filesize": best_audio.get("filesize") or best_audio.get("filesize_approx"),
+            "width": None, "height": None,
+            "abr": best_audio.get("abr"),
+            "has_audio": True,
+            "watermark": False,
+        })
+    return formats
 
 
 def build_formats(info: dict, page_url: str, request: Request) -> list:
     extractor = info.get("extractor_key") or info.get("extractor") or ""
+    if is_youtube(page_url) or "youtube" in extractor.lower():
+        return youtube_formats(info, page_url, request)
     raw_formats = info.get("formats") or []
     if not raw_formats and info.get("url"):
         raw_formats = [info]
@@ -297,6 +404,8 @@ def build_formats(info: dict, page_url: str, request: Request) -> list:
             continue
         protocol = (fmt.get("protocol") or "").lower()
         ext = (fmt.get("ext") or "").lower()
+        if ext in ("mhtml", "html"):
+            continue  # storyboard/صفحة — ليست ملف وسائط
         vcodec = fmt.get("vcodec")
         acodec = fmt.get("acodec")
         is_stream = (
@@ -521,10 +630,22 @@ def scrape_page(url: str):
             continue
         if absolute.startswith("data:"):
             continue
-        seen.add(absolute)
         ext = path_extension(absolute)
         if ext in STREAM_EXTENSIONS:
             continue  # بث داخل صفحة: يحتاج yt-dlp على رابط البث نفسه
+        # og:video عند يوتيوب وغيره غالبًا رابط صفحة تضمين (/embed/)
+        # لا ملف وسائط؛ حفظه بامتداد mp4 ينتج ملف HTML لا يفتح.
+        # لا نقبل إلا امتداد وسائط معروفًا أو نوع محتوى وسائط مؤكدًا.
+        if "/embed" in urllib.parse.urlparse(absolute).path:
+            continue
+        if ext not in DIRECT_KINDS:
+            _status, headers = http_head(absolute)
+            content_type = (headers.get("content-type") or "").split(";")[0].strip().lower()
+            confirmed = kind_for_content_type(content_type)
+            if confirmed != kind:
+                continue
+            ext = CONTENT_TYPE_EXT.get(content_type, ext)
+        seen.add(absolute)
         kind = DIRECT_KINDS.get(ext, kind)
         label = {"video": "فيديو من الصفحة", "audio": "صوت من الصفحة",
                  "image": "صورة من الصفحة", "file": "ملف من الصفحة"}[kind]
@@ -767,6 +888,25 @@ def fallback_file_result(url: str, reason: str = ""):
     }
 
 
+
+def probe_media_file(path: str) -> bool:
+    """ffprobe: هل في الملف مسار صوت أو صورة فعلي؟"""
+    if os.path.getsize(path) < 1024:
+        return False
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        with open(path, "rb") as handle:
+            head = handle.read(512).lstrip().lower()
+        return not head.startswith((b"<!doctype", b"<html"))
+    try:
+        result = subprocess.run(
+            [ffprobe, "-v", "error", "-show_entries", "stream=codec_type",
+             "-of", "csv=p=0", path],
+            capture_output=True, text=True, timeout=30)
+        return any(kind in result.stdout for kind in ("video", "audio"))
+    except Exception:
+        return False
+
 # ---------------------------------------------------------------- routes
 
 @app.get("/health")
@@ -776,6 +916,7 @@ def health():
         "service": "nazzelha-pro-extractor",
         "yt_dlp_version": yt_dlp.version.__version__,
         "auth_configured": bool(API_KEY),
+        "deno_available": bool(shutil.which("deno")),
     }
 
 
@@ -831,6 +972,20 @@ def extract(payload: ExtractRequest, request: Request,
     except Exception as error:  # لا نوقف السلسلة عند أي خطأ
         ytdlp_error = str(error)
 
+    # يوتيوب: og:video صفحة تضمين لا ملف؛ عند فشل yt-dlp نصرّح
+    # بالسبب بدل تقديم ملف وهمي لا يفتح
+    if is_youtube(url):
+        lowered_yt = ytdlp_error.lower()
+        if any(word in lowered_yt for word in ("private", "login", "sign in")):
+            detail = "هذا الفيديو خاص أو يتطلب تسجيل دخول، فلا يمكن استخراجه."
+        elif "age" in lowered_yt:
+            detail = "هذا الفيديو مقيّد بالعمر ويتطلب تسجيل دخول، فلا يمكن استخراجه."
+        else:
+            detail = ("تعذر استخراج فيديو يوتيوب من الخادم حاليًا "
+                      "(قد يكون حجبًا مؤقتًا من يوتيوب على IP الخادم). "
+                      "جرّب بعد قليل أو برابط فيديو آخر.")
+        raise HTTPException(status_code=422, detail=detail)
+
     # 4) مسح صفحة الويب
     scraped = scrape_page(url)
     if scraped:
@@ -857,24 +1012,34 @@ def fetch(url: str, format_id: str, background: BackgroundTasks,
         raise HTTPException(status_code=400, detail="معرّف الصيغة غير صالح.")
 
     workdir = tempfile.mkdtemp(prefix="nazzelha-")
-    options = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "format": format_id,
-        "merge_output_format": "mp4",
-        "outtmpl": os.path.join(workdir, "%(title).80s.%(ext)s"),
-        "socket_timeout": 60,
-        "http_headers": {"User-Agent": USER_AGENT},
-    }
-    try:
-        with yt_dlp.YoutubeDL(options) as ydl:
-            ydl.download([url])
-    except Exception as error:
+    attempts = [None]
+    if is_youtube(url):
+        attempts += YOUTUBE_CLIENT_FALLBACKS
+    last_error = None
+    downloaded = False
+    for clients in attempts:
+        extra = {
+            "format": format_id,
+            "merge_output_format": "mp4",
+            "outtmpl": os.path.join(workdir, "%(title).80s.%(ext)s"),
+            "socket_timeout": 60,
+        }
+        if clients:
+            extra["extractor_args"] = {"youtube": {"player_client": clients}}
+        try:
+            with yt_dlp.YoutubeDL(ytdlp_options(extra)) as ydl:
+                ydl.download([url])
+            downloaded = True
+            break
+        except Exception as error:
+            last_error = error
+            for name in os.listdir(workdir):  # نظّف بقايا المحاولة الفاشلة
+                os.remove(os.path.join(workdir, name))
+    if not downloaded:
         shutil.rmtree(workdir, ignore_errors=True)
         raise HTTPException(
             status_code=422,
-            detail=f"تعذر جلب الملف عبر الخادم. حدّث yt-dlp وحاول مجددًا. ({str(error)[:200]})",
+            detail=f"تعذر جلب الملف عبر الخادم. حدّث yt-dlp وحاول مجددًا. ({str(last_error)[:200]})",
         )
 
     files = [
@@ -885,5 +1050,21 @@ def fetch(url: str, format_id: str, background: BackgroundTasks,
         shutil.rmtree(workdir, ignore_errors=True)
         raise HTTPException(status_code=422, detail="لم ينتج الخادم ملفًا لهذه الصيغة.")
     biggest = max(files, key=os.path.getsize)
+    # تحقق أخير: الملف وسائط حقيقية (فيه مسار صوت/صورة) لا صفحة HTML
+    # محفوظة بامتداد فيديو — هذا ما كان يجعل الملف لا يفتح على الجهاز
+    if not probe_media_file(biggest):
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise HTTPException(
+            status_code=422,
+            detail="الملف الناتج ليس وسائط صالحة، فلم نرسله. جرّب جودة أخرى.",
+        )
+    ext = path_extension(biggest)
+    media_type = {
+        "mp4": "video/mp4", "m4v": "video/mp4", "mov": "video/quicktime",
+        "webm": "video/webm", "mkv": "video/x-matroska",
+        "mp3": "audio/mpeg", "m4a": "audio/mp4", "opus": "audio/opus",
+        "ogg": "audio/ogg", "wav": "audio/wav",
+    }.get(ext, "application/octet-stream")
     background.add_task(shutil.rmtree, workdir, ignore_errors=True)
-    return FileResponse(biggest, filename=os.path.basename(biggest))
+    return FileResponse(biggest, filename=os.path.basename(biggest),
+                        media_type=media_type)

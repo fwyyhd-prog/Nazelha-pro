@@ -1,4 +1,5 @@
 fastapi>=0.110
 uvicorn[standard]>=0.29
-yt-dlp>=2024.8.6
-curl-cffi>=0.7
+# default = سكربتات حل تحديات يوتيوب (yt-dlp-ejs)، deno = محرك JS
+# الذي يشغّلها (يوتيوب الحديث لا يعمل بدونه)، curl-cffi لمحاكاة المتصفح
+yt-dlp[default,deno,curl-cffi]>=2025.11.12
